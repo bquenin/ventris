@@ -6,7 +6,7 @@ import sys
 import zlib
 from pathlib import Path
 
-from ventris_workbench import __version__, dsprobe, emulator, pcsx2, ps1probe, ps2probe
+from ventris_workbench import __version__, dsprobe, emulator, pcsx2, ps1probe, ps2probe, pspprobe
 from ventris_workbench.bindiff import diff_ranges, merge_ranges
 from ventris_workbench.patch import PatchError, apply_patch, create_bps, detect_format
 from ventris_workbench.platforms import ps1, snes, w65816
@@ -194,6 +194,37 @@ def _cmd_ps1_probe(args: argparse.Namespace) -> int:
         plan,
         emulator=args.emulator,
         bios=args.bios,
+        portable=args.portable,
+        timeout=args.timeout,
+    )
+    for path in files:
+        print(path)
+    return 0
+
+
+def _cmd_psp_probe(args: argparse.Namespace) -> int:
+    plan = pspprobe.Plan(
+        frames=args.frames,
+        input=args.input,
+        shots=args.shot,
+        dumps=args.dump,
+        registers=args.registers,
+        reads=args.reads,
+        writes=args.writes,
+        exec=args.exec,
+        trace_from=args.trace_from,
+        state=args.state,
+        save=args.save or "",
+        pokes=args.poke,
+        graphics=args.graphics,
+        cpu=args.cpu or "",
+        real_time=args.real_time,
+    )
+    files = pspprobe.run(
+        args.game,
+        args.output,
+        plan,
+        emulator=args.emulator,
         portable=args.portable,
         timeout=args.timeout,
     )
@@ -493,6 +524,89 @@ def build_parser() -> argparse.ArgumentParser:
     ps1_probe.add_argument("--timeout", type=int, default=300, help="seconds before giving up")
     ps1_probe.set_defaults(func=_cmd_ps1_probe)
 
+    psp_probe = sub.add_parser(
+        "psp-probe",
+        help="run a PlayStation Portable game in PPSSPPHeadless with scripted input and record what it does",
+        description="Starts PPSSPPHeadless with its built-in WebSocket debugger, from power-on or from a saved "
+        "state, and quits at the last frame. Needs the PPSSPP environment variable to name PPSSPPHeadless, "
+        "or --emulator.",
+    )
+    psp_probe.add_argument("game", type=Path, help="the UMD .iso image")
+    psp_probe.add_argument("-o", "--output", type=Path, required=True, help="path prefix for everything written")
+    psp_probe.add_argument("--frames", type=int, default=600, help="frame at which to stop")
+    psp_probe.add_argument(
+        "--input",
+        nargs="*",
+        action="extend",
+        default=[],
+        metavar="STEP",
+        help="input steps FRAME:KIND:BUTTONS, where KIND is mash, press, hold or none; such as 0:mash:start",
+    )
+    psp_probe.add_argument(
+        "--shot", nargs="*", action="extend", type=int, default=[], metavar="FRAME", help="take screenshots"
+    )
+    psp_probe.add_argument(
+        "--dump",
+        nargs="*",
+        action="extend",
+        default=[],
+        metavar="WHAT@FRAME",
+        help="save memory: ram@300 (24 MiB), vram@300 (2 MiB), scratch@300 (16 KiB), or ADDRESS:LENGTH@300",
+    )
+    psp_probe.add_argument(
+        "--registers", nargs="*", action="extend", type=int, default=[], metavar="FRAME", help="save GPRs"
+    )
+    psp_probe.add_argument(
+        "--reads", nargs="*", action="extend", default=[], metavar="START-END", help="record reads in this range"
+    )
+    psp_probe.add_argument(
+        "--writes", nargs="*", action="extend", default=[], metavar="START-END", help="record writes in this range"
+    )
+    psp_probe.add_argument(
+        "--exec",
+        nargs="*",
+        action="extend",
+        default=[],
+        metavar="ADDRESS",
+        help="log registers each time this address executes",
+    )
+    psp_probe.add_argument(
+        "--trace-from", type=int, default=0, metavar="FRAME", help="start watching and logging at this frame"
+    )
+    psp_probe.add_argument("--state", type=Path, help="saved state (.ppst) to start from")
+    psp_probe.add_argument("--save", metavar="FILE@FRAME", help="save a state at this frame")
+    psp_probe.add_argument(
+        "--poke",
+        nargs="*",
+        action="extend",
+        default=[],
+        metavar="ADDRESS:FILE[:OFFSET:LENGTH][@FRAME]",
+        help="write bytes of a file into memory",
+    )
+    psp_probe.add_argument(
+        "--graphics",
+        choices=("software", "vulkan", "directx11", "gles"),
+        default="software",
+        help="PPSSPPHeadless graphics backend (default software)",
+    )
+    psp_probe.add_argument(
+        "--cpu",
+        choices=("interpreter", "ir", "jit", "jit-ir"),
+        help="PPSSPP CPU core (defaults to jit, or jit-ir when memory watches are active)",
+    )
+    psp_probe.add_argument("--real-time", action="store_true", help="run at the game's own speed")
+    psp_probe.add_argument(
+        "--emulator", type=Path, help=f"the PPSSPPHeadless binary, when {pspprobe.EMULATOR_VARIABLE} is not set"
+    )
+    psp_probe.add_argument(
+        "--portable",
+        type=Path,
+        metavar="FOLDER",
+        help="memstick directory to keep saves/settings between runs; by default an empty temp folder",
+    )
+    psp_probe.add_argument("--timeout", type=int, default=300, help="seconds before giving up")
+    psp_probe.set_defaults(func=_cmd_psp_probe)
+
     addr = sub.add_parser("addr", help="convert between SNES CPU addresses and file offsets")
     addr.add_argument("value", help="hexadecimal address or offset")
     addr.add_argument("--mapping", choices=("LoROM", "HiROM", "ExHiROM"), required=True)
@@ -519,6 +633,7 @@ def main(argv: list[str] | None = None) -> int:
         pcsx2.Pcsx2Error,
         ps2probe.ProbeError,
         dsprobe.DesmumeError,
+        pspprobe.PpssppError,
         ps1.DiscError,
         OSError,
     ) as error:

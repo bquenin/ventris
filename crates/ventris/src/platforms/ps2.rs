@@ -39,9 +39,11 @@ pub(crate) const DEEPEST_FOLDER: usize = 32;
 /// How much of an image is read or copied at a time.
 const CHUNK: usize = 1 << 24;
 /// In the volume descriptor: the number of sectors, little-endian then big-endian.
-const VOLUME_SIZE: u64 = 80;
+pub(crate) const VOLUME_SIZE: u64 = 80;
+/// In a directory record: the file's first sector, little-endian then big-endian.
+pub(crate) const RECORD_SECTOR: u64 = 2;
 /// In a directory record: the file's size, little-endian then big-endian.
-const RECORD_SIZE: u64 = 10;
+pub(crate) const RECORD_SIZE: u64 = 10;
 /// The kind of UDF descriptor that sits in the image's last sector.
 const UDF_ANCHOR: u16 = 2;
 
@@ -73,7 +75,7 @@ pub(crate) fn is_blank(char: char) -> bool {
 }
 
 /// Up to `length` bytes of a file from `offset`; fewer when the file ends first.
-fn read_at(file: &mut File, offset: u64, length: u64) -> io::Result<Vec<u8>> {
+pub(crate) fn read_at(file: &mut File, offset: u64, length: u64) -> io::Result<Vec<u8>> {
     file.seek(SeekFrom::Start(offset))?;
     let mut data = Vec::with_capacity(length.min(CHUNK as u64) as usize);
     file.take(length).read_to_end(&mut data)?;
@@ -344,7 +346,7 @@ pub(crate) fn extent(record: &[u8]) -> (u32, u32) {
 }
 
 /// A 32-bit number as ISO 9660 stores it: little-endian, then big-endian.
-fn both_ways(number: u32) -> [u8; 8] {
+pub(crate) fn both_ways(number: u32) -> [u8; 8] {
     let mut bytes = [0; 8];
     bytes[..4].copy_from_slice(&number.to_le_bytes());
     bytes[4..].copy_from_slice(&number.to_be_bytes());
@@ -352,7 +354,7 @@ fn both_ways(number: u32) -> [u8; 8] {
 }
 
 /// How many sectors a file of `size` bytes takes.
-fn sectors_for(size: u64) -> u64 {
+pub(crate) fn sectors_for(size: u64) -> u64 {
     size.div_ceil(SECTOR)
 }
 
@@ -493,7 +495,7 @@ impl Platform for Ps2 {
     }
 
     fn recognises(&self, path: &Path) -> Result<bool> {
-        Ok(is_disc(path))
+        Ok(is_disc(path) && !super::psp::is_disc(path))
     }
 
     fn glance(&self, path: &Path) -> Result<Option<Glance>> {
