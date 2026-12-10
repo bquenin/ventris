@@ -660,12 +660,13 @@ def run(
     regs_set = set(plan.registers)
     has_watches = bool(watch_segments or exec_addrs)
     uses_vram_boundary = any(addr + size == 0x04800000 for addr, size, _, _ in watch_segments)
-    if uses_vram_boundary and plan.cpu and plan.cpu != "interpreter":
+    if uses_vram_boundary and plan.cpu and plan.cpu != "ir":
         raise ProbeError(
-            "VRAM watches ending at the 2 MiB mirror boundary require --cpu interpreter "
-            "(PPSSPP's native IR backend does not expand VRAM mirrors when end == 0x04800000)"
+            "VRAM watches ending at the 2 MiB mirror boundary require --cpu ir "
+            "(native JIT/IR backends skip VRAM mirrors when end == 0x04800000, "
+            "and plain interpreter rounds sub-word watch addresses)"
         )
-    cpu_core = plan.cpu or ("interpreter" if uses_vram_boundary else ("jit-ir" if watch_segments else "jit"))
+    cpu_core = plan.cpu or ("ir" if uses_vram_boundary else ("jit-ir" if watch_segments else "jit"))
 
     output.parent.mkdir(parents=True, exist_ok=True)
     port = _pick_port()
