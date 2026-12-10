@@ -15,7 +15,6 @@ from __future__ import annotations
 import base64
 import contextlib
 import hashlib
-import itertools
 import json
 import os
 import socket
@@ -152,35 +151,38 @@ def _merge_watch_ranges(
     read_ranges: list[tuple[int, int]],
     write_ranges: list[tuple[int, int]],
 ) -> list[tuple[int, int, bool, bool]]:
-    """Split inclusive ``(start, end)`` read/write ranges into disjoint half-open segments.
+    """Merge inclusive ``(start, end)`` read/write ranges into disjoint half-open watches.
 
-    Returns ``(address, size, read, write)`` tuples so overlapping read and write watches share a
-    single combined breakpoint on their intersection instead of one masking the other in PPSSPP.
+    PPSSPP checks only the first intersecting watch for a multi-byte access (up to 16 bytes for
+    VFPU loads/stores). Any overlapping or near-adjacent (< 16 bytes apart) ranges are therefore
+    merged into a single watch carrying the union of their read/write flags so cross-boundary
+    accesses are never dropped, and ``_write_hits`` filters delivered hits back to the caller's
+    exact requested ranges.
     """
-    r_spans: list[tuple[int, int]] = []
+    spans: list[tuple[int, int, bool, bool]] = []
     for start, end in read_ranges:
         if end >= 0x1_0000_0000:
             raise ProbeError(f"watch range {start:08x}-{end:08x} exceeds 32-bit address space")
-        r_spans.append((start, end + 1))
-    w_spans: list[tuple[int, int]] = []
+        spans.append((start, end + 1, True, False))
     for start, end in write_ranges:
         if end >= 0x1_0000_0000:
             raise ProbeError(f"watch range {start:08x}-{end:08x} exceeds 32-bit address space")
-        w_spans.append((start, end + 1))
+        spans.append((start, end + 1, False, True))
+    if not spans:
+        return []
 
-    points = sorted({pt for span in (*r_spans, *w_spans) for pt in span})
-    raw_segments: list[tuple[int, int, bool, bool]] = []
-    for a, b in itertools.pairwise(points):
-        want_r = any(s <= a and b <= e for s, e in r_spans)
-        want_w = any(s <= a and b <= e for s, e in w_spans)
-        if not (want_r or want_w):
-            continue
-        if raw_segments and raw_segments[-1][0] + raw_segments[-1][1] == a and raw_segments[-1][2:] == (want_r, want_w):
-            prev_addr, prev_size, _, _ = raw_segments[-1]
-            raw_segments[-1] = (prev_addr, prev_size + (b - a), want_r, want_w)
+    spans.sort(key=lambda item: (item[0], item[1]))
+    merged: list[tuple[int, int, bool, bool]] = [spans[0]]
+    for start, end, want_r, want_w in spans[1:]:
+        prev_start, prev_end, prev_r, prev_w = merged[-1]
+        # Merge overlapping/touching spans, or nearby spans (< 16 bytes apart) with different access
+        # flags so a multi-byte access cannot hit a read-only watch first and miss a write watch.
+        gap = start - prev_end
+        if gap <= 0 or (gap < 16 and (prev_r, prev_w) != (want_r, want_w)):
+            merged[-1] = (prev_start, max(prev_end, end), prev_r or want_r, prev_w or want_w)
         else:
-            raw_segments.append((a, b - a, want_r, want_w))
-    return raw_segments
+            merged.append((start, end, want_r, want_w))
+    return [(start, end - start, want_r, want_w) for start, end, want_r, want_w in merged]
 
 
 def _plan_dumps(raw_dumps: list[str]) -> dict[int, list[tuple[str, int, int]]]:
@@ -503,7 +505,13 @@ def _connect(port: int, proc: subprocess.Popen[bytes], log_file: object, deadlin
     raise PpssppError(f"could not connect to PPSSPPHeadless on port {port}: {last_err}")
 
 
-def _write_hits(path: Path, hits: list[dict], kind: str, missed: int = 0) -> None:
+def _write_hits(
+    path: Path,
+    hits: list[dict],
+    kind: str,
+    missed: int = 0,
+    ranges: list[tuple[int, int]] | None = None,
+) -> None:
     counts: dict[tuple[int, str], list[int]] = defaultdict(list)
     for item in hits:
         hit = item.get("hit", {})
@@ -511,7 +519,11 @@ def _write_hits(path: Path, hits: list[dict], kind: str, missed: int = 0) -> Non
             continue
         if hit.get("access") != kind:
             continue
-        counts[(hit.get("pc", 0), hit.get("source", ""))].append(hit.get("address", 0))
+        addr = int(hit.get("address", 0))
+        size = max(1, int(hit.get("size", 1)))
+        if ranges is not None and not any(addr < end + 1 and addr + size > start for start, end in ranges):
+            continue
+        counts[(hit.get("pc", 0), hit.get("source", ""))].append(addr)
     delivered = sum(len(v) for v in counts.values())
     if missed > 0:
         header = f"# {kind} watch hits ({delivered} delivered; INCOMPLETE: {missed} breakpoint event(s) dropped)"
@@ -721,17 +733,17 @@ def run(
                 cpu_list = session.request("cpu.breakpoint.list")
                 server_cpu_hits = sum(int(bp.get("hits", 0)) for bp in cpu_list.get("breakpoints", []))
                 delivered_cpu_hits = sum(
-                    1 for item in session.breakpoint_hits if item.get("hit", {}).get("kind") == "cpu"
+                    1 for item in session.breakpoint_hits if item.get("hit", {}).get("kind") == "exec"
                 )
                 missed_cpu = max(missed_cpu, max(0, server_cpu_hits - delivered_cpu_hits))
 
             if read_ranges:
                 reads_path = Path(f"{output}-reads.txt")
-                _write_hits(reads_path, session.breakpoint_hits, "read", missed=missed_mem)
+                _write_hits(reads_path, session.breakpoint_hits, "read", missed=missed_mem, ranges=read_ranges)
                 written.append(reads_path)
             if write_ranges:
                 writes_path = Path(f"{output}-writes.txt")
-                _write_hits(writes_path, session.breakpoint_hits, "write", missed=missed_mem)
+                _write_hits(writes_path, session.breakpoint_hits, "write", missed=missed_mem, ranges=write_ranges)
                 written.append(writes_path)
             if exec_addrs:
                 exec_path = Path(f"{output}-exec.txt")

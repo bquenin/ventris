@@ -163,11 +163,10 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// (including if `output` is a hard link to the source image).
 fn create_sibling_temp(output: &Path) -> Result<(PathBuf, File)> {
     let parent = output.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-    let stem = output.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
     let pid = std::process::id();
     for _ in 0..1024 {
         let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let candidate = parent.join(format!(".{stem}.ventris-tmp-{pid}-{seq}"));
+        let candidate = parent.join(format!(".ventris-tmp-{pid}-{seq}"));
         match OpenOptions::new().read(true).write(true).create_new(true).open(&candidate) {
             Ok(file) => return Ok((candidate, file)),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,

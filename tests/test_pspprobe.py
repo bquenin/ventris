@@ -32,16 +32,27 @@ def test_plan_dumps_disambiguates_colliding_lengths_and_rejects_duplicates() -> 
         pspprobe._plan_dumps(["08804000:10@60", "08804000:10@60"])
 
 
-def test_merge_watch_ranges_inclusive_and_disjoint_overlap() -> None:
+def test_merge_watch_ranges_inclusive_and_union_overlap(tmp_path: Path) -> None:
     # Single inclusive range includes its last byte.
     assert pspprobe._merge_watch_ranges([(0x09000000, 0x09000004)], []) == [(0x09000000, 5, True, False)]
-    # Partial read/write overlap splits into 3 disjoint segments with combined RW in the middle.
-    segs = pspprobe._merge_watch_ranges([(0x09000000, 0x09000100)], [(0x09000040, 0x09000080)])
-    assert segs == [
-        (0x09000000, 0x40, True, False),
-        (0x09000040, 0x41, True, True),
-        (0x09000081, 0x80, True, False),
+    # Overlapping read/write ranges union into one RW watch so cross-boundary accesses never miss.
+    assert pspprobe._merge_watch_ranges([(0x09000001, 0x09000002)], [(0x09000000, 0x09000003)]) == [
+        (0x09000000, 4, True, True)
     ]
+    # Distant read and write ranges stay separate.
+    assert pspprobe._merge_watch_ranges([(0x09000000, 0x09000003)], [(0x09000100, 0x09000103)]) == [
+        (0x09000000, 4, True, False),
+        (0x09000100, 4, False, True),
+    ]
+    # _write_hits filters back to requested ranges while keeping cross-boundary multi-byte hits.
+    out = tmp_path / "reads.txt"
+    hits = [
+        {"hit": {"kind": "memory", "access": "read", "pc": 0x08810000, "address": 0x09000000, "size": 4, "source": ""}},
+        {"hit": {"kind": "memory", "access": "read", "pc": 0x08810004, "address": 0x09000000, "size": 1, "source": ""}},
+    ]
+    pspprobe._write_hits(out, hits, "read", ranges=[(0x09000001, 0x09000002)])
+    text = out.read_text(encoding="utf-8")
+    assert "08810000" in text and "08810004" not in text
 
 
 def test_mash_expansion_clamped_to_frames() -> None:
