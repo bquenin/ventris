@@ -43,8 +43,8 @@ start work, and the build can come later, from you or from someone else.
 - **The game**, the release you mean to support, as a clean image. Your own copy; it never goes into the
   repository.
 - **An emulator with a debugger**: Mesen for the Super Famicom, PCSX-Redux for the PlayStation, PCSX2 for
-  the PlayStation 2, DeSmuME for the Nintendo DS. The workbench drives all four, once they are
-  [set up](#setting-up-the-emulators) for it.
+  the PlayStation 2, DeSmuME for the Nintendo DS, PPSSPP for the PlayStation Portable. The workbench drives all
+  five, once they are [set up](#setting-up-the-emulators) for it.
 - **The workbench**, the Python package in `src/ventris_workbench`: tools for taking a game apart. Install
   [uv](https://docs.astral.sh/uv/) and Python 3.11 or later; `uv run ventris-workbench --help` lists the
   tools. Nothing in it is part of what a translator runs.
@@ -83,7 +83,7 @@ Linux too, but the workbench's commands have not been tried with them there.
 
 Two things are yours to supply, and neither ever goes into the repository: the game, your own copy, and
 for the PlayStation and the PlayStation 2 a BIOS dumped from your own console. PCSX-Redux and PCSX2 cannot
-start a game without one. DeSmuME needs none: it stands in for the Nintendo DS's own.
+start a game without one. DeSmuME and PPSSPP need none: they stand in for their consoles' own.
 
 ### Mesen, for the Super Famicom
 
@@ -209,6 +209,33 @@ It takes a few seconds and prints the path of the one file it wrote, `work/game/
 screens, the top one above the bottom one, ten seconds after power-on, usually the game's opening or title
 screen. An error that names `DESMUME` says the variable is not set or does not lead to a file; one saying
 the library is not built with `interface-hooks.patch` means it is DeSmuME's own, or another file.
+
+### PPSSPP, for the PlayStation Portable
+
+[PPSSPP](https://github.com/hrydgard/ppsspp) has a headless build (`PPSSPPHeadless`) with a built-in WebSocket
+debugger (`--debugger=PORT`), which is all the workbench needs: no patch. Build it from source with its
+submodules; the workbench has been used with a build of commit `28d1d9324` (December 2026). On Windows, from
+a Developer Command Prompt in the folder of the source:
+
+```bash
+MSBuild Windows/PPSSPP.sln -t:PPSSPPHeadless -p:Configuration=Release -p:Platform=x64 -m
+```
+
+which puts the binary at `Windows/x64/Release/PPSSPPHeadless.exe`.
+
+1. Set the environment variable `PPSSPP` to the path of `PPSSPPHeadless` (`PPSSPPHeadless.exe` on Windows).
+
+Like Mesen and DeSmuME, PPSSPPHeadless is started by the workbench for each run, with no window, and uses a
+fresh temporary memory stick (`--portable` names a folder to keep saves in instead).
+
+To check, run the game from power-on for 600 frames and take a screenshot at the end:
+
+```bash
+uv run ventris-workbench psp-probe roms/game.iso -o work/game/first --frames 600 --shot 600
+```
+
+It takes a few seconds and prints the path of the screenshot it wrote, `work/game/first-shot-600.png`. An error
+that names `PPSSPP` sends you back to the step above.
 
 ## From a line on screen to where it is stored
 
@@ -365,6 +392,28 @@ as `main@300` for the 4 MiB of main memory, `bgb@300` for the sub engine's video
 a length as the ARM9 sees them. Each run starts the game afresh, from power-on or from `--state`, and the
 same run gives the same result, so a run can be repeated with a watch added. Use `--trace-from` to set the
 watches only from the frame where they are wanted: they slow the game, `--exec` most of all.
+
+### Watch the game run (PlayStation Portable)
+
+`psp-probe` runs a game headless in [PPSSPP](#ppsspp-for-the-playstation-portable) over its WebSocket debugger:
+it starts from power-on or from `--state`, sends button inputs, takes screenshots (`--shot`), dumps memory
+(`--dump ram@FRAME`, `vram@FRAME`, `scratch@FRAME`, or `ADDRESS:LENGTH@FRAME`), reads CPU registers
+(`--registers`), records memory read/write watches (`--reads`, `--writes`) and execution logs (`--exec`), pokes
+memory (`--poke`), and saves a state (`--save`).
+
+```bash
+# from power-on to the title screen, then save a state and dump main RAM (24 MiB at 0x08800000)
+uv run ventris-workbench psp-probe roms/game.iso -o work/game/title --frames 900 \
+    --input 600:press:start --shot 900 --dump ram@900 --save title.ppst@900
+
+# from that state, watch reads on a RAM range (uses --cpu jit-ir automatically when watching memory)
+uv run ventris-workbench psp-probe roms/game.iso -o work/game/watch --state work/game/title.ppst \
+    --frames 60 --reads 09000000-09010000 --shot 60
+```
+
+Input steps are `FRAME:KIND:BUTTONS` with PSP button names (`cross`, `circle`, `square`, `triangle`, `start`,
+`select`, `up`, `down`, `left`, `right`, `l`/`ltrigger`, `r`/`rtrigger`). `--graphics software` is the default
+so screenshots work reliably headless without a GPU context.
 
 ## Three adapters, three situations
 

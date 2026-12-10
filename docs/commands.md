@@ -122,8 +122,8 @@ file:
   archive holds one cartridge image.
 - **A PlayStation game** as its disc image: the `.bin` of its data track, or the `.cue` sheet that names
   it. A `.bin` given alone is taken to be the data track.
-- **A PlayStation 2 game** as its disc image (`.iso`). A disc image is opened, not loaded: the commands
-  read the files inside it that they need.
+- **A PlayStation 2 or PlayStation Portable game** as its disc image (`.iso`). A disc image is opened, not
+  loaded: the commands read the files inside it that they need.
 
 A game is recognised by the SHA-1 of its image, so only the release an adapter was made for is recognised.
 An image that already has a fan patch applied is a different file and is not recognised as the game. A

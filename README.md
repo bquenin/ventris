@@ -85,8 +85,8 @@ a form for each.
 
 ## Games
 
-It is early days: five games so far, one on the Super Famicom, one on the PlayStation, two on the
-PlayStation 2 and one on the Nintendo DS.
+It is early days: six games so far, one on the Super Famicom, one on the PlayStation, two on the
+PlayStation 2, one on the Nintendo DS and one on the PlayStation Portable.
 
 | Game | Extract | Insert |
 | --- | --- | --- |
@@ -95,6 +95,7 @@ PlayStation 2 and one on the Nintendo DS.
 | Super Robot Wars Z (PlayStation 2) | stage dialogue, captions and objectives, battle lines, the names and help of the data lists, menus, the library, help and tutorial, summaries, credits, prologue, and the names of maps and squads | not yet |
 | Ganbare Goemon: Tōkai Dōchū Ōedo Tengurigaeshi no Maki (Nintendo DS) | the scenes, what the townspeople and the shopkeepers say, the help, and the messages of the save and the wireless link | all of it, longer strings included, in any alphabet, with lines broken to the box; the storyteller's screens written across with an option |
 | G.O.D pure (PlayStation) | dialogue, and the program's own text: shops, help pages, item, monster and place names, battle messages, menus, the bosses' speeches in battle | dialogue, longer strings included, in the Latin alphabet each letter at its own width by a renderer put into the game, so a line holds about 35; the program's text in the room its strings share; the menus' labels in their slots; the bosses' speeches not yet |
+| Warship Gunner 2 Portable (PlayStation Portable) | menus, parts, weapons, enemies, skills and rank tables, tutorials, ship blueprint names, and mission story, briefing, objective and radio scripts | menus, tutorials and story scripts, longer strings included, in any alphabet; ship blueprint names up to 24 bytes |
 
 Each adapter was made for one release of its game, the Japanese one. The app shows each game's limits on
 the game's page, and the command `ventris games` lists the same, with the release.

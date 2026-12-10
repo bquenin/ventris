@@ -344,7 +344,7 @@ fn search(folder: &Path, depth: usize, survey: &mut Survey) {
             continue;
         }
         let own_name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-        let mut glimpse = None;
+        let mut glimpses = Vec::new();
         for platform in platforms::ALL.iter().copied() {
             // A file that cannot be sized up, such as a damaged archive, is passed over.
             let Ok(Some(glance)) = platform.glance(&path) else { continue };
@@ -352,15 +352,16 @@ fn search(folder: &Path, depth: usize, survey: &mut Survey) {
             if !could_be.is_empty() {
                 let (file_size, modified) = (about.len(), about.modified().ok());
                 survey.candidates.push(Candidate { path: path.clone(), file_size, modified, platform, could_be });
-                glimpse = None;
+                glimpses.clear();
                 break;
             }
             // An image inside an archive is not looked at: that would mean unpacking it.
-            if glimpse.is_none() && glance.name == own_name {
-                glimpse = Some(Glimpse::Peek { path: path.clone(), platform, size: glance.size });
+            // Keep a glimpse for each platform whose glance matches (e.g. PS2 and PSP both use .iso).
+            if glance.name == own_name {
+                glimpses.push(Glimpse::Peek { path: path.clone(), platform, size: glance.size });
             }
         }
-        survey.glimpses.extend(glimpse);
+        survey.glimpses.extend(glimpses);
     }
 }
 
