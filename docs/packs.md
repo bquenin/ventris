@@ -485,8 +485,9 @@ Each game's limits are given by `ventris games`. What follows is what else a pac
 
 ### Warship Gunner 2 Portable (`wg2p-psp`)
 
-- Four bodies of text can be translated and rebuilt: `menus` (`dat-14`..`dat-43`), `tutorials` (`dat-27`,
-  `dat-38`, `dat-40`), `ships` (`ships-28`..`ships-39`), and `story` (`bev-339`..`bev-422`).
+- Four bodies of text can be translated and rebuilt: `menus` (`dat-14`–`dat-26`, `dat-32`, `dat-36`,
+  `dat-37`, `dat-42`, `dat-43`), `tutorials` (`dat-27`, `dat-38`, `dat-40`), `ships` (`ships-28`,
+  `ships-29`, `ships-30`, `ships-39`), and `story` (`bev-339`–`bev-422`).
 - Strings in `menus`, `tutorials`, and `story` may grow, and are not wrapped to the screen automatically:
   put line breaks in the pack where a line would run past its box, and check it in PPSSPP. Keep the game's
   inline `#` and `~` formatting codes (such as `#c...`, `#U...`, `~p...`) as written.
