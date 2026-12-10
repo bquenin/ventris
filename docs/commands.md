@@ -35,10 +35,10 @@ Download the program for your system from the
 
 | System | File |
 | --- | --- |
-| Windows | `ventris-0.4.0-windows-x86_64.zip` |
-| macOS, Apple silicon (M1 and later) | `ventris-0.4.0-macos-aarch64.tar.gz` |
-| macOS, Intel | `ventris-0.4.0-macos-x86_64.tar.gz` |
-| Linux | `ventris-0.4.0-linux-x86_64.tar.gz` |
+| Windows | `ventris-0.5.0-windows-x86_64.zip` |
+| macOS, Apple silicon (M1 and later) | `ventris-0.5.0-macos-aarch64.tar.gz` |
+| macOS, Intel | `ventris-0.5.0-macos-x86_64.tar.gz` |
+| Linux | `ventris-0.5.0-linux-x86_64.tar.gz` |
 
 It is one program, `ventris` (`ventris.exe` on Windows), with nothing else to install, and the fonts it
 needs are built in. It is not signed yet;
@@ -78,7 +78,7 @@ Tales of Phantasia (Super Famicom, Japan)
   id         top-sfc
   release    Japan
   file       C:\path\to\your\games\snes\Tales of Phantasia (Japan).zip
-found 1 of the 5 games there are adapters for; 2 files had the size of one
+found 1 of the 6 games there are adapters for; 2 files had the size of one
 ```
 
 If it does not list your game, see [Your copy of the game](playing.md#your-copy-of-the-game). Then see
@@ -93,7 +93,7 @@ ventris insert "C:\path\to\your\games\Tales of Phantasia (Japan).zip" ventris-pa
 second is the pack's folder, and `-o` names the file to write. Put quotes around a path that has spaces in
 it. Give the new file the same ending as the game's own (`.sfc` or `.nds` for a cartridge, even when your
 copy is a zip archive; `.bin` for a PlayStation disc, whose `.cue` is written beside it; `.iso` for a
-PlayStation 2 disc). Then [play it](playing.md#play-it).
+PlayStation 2 or PlayStation Portable disc). Then [play it](playing.md#play-it).
 
 ## For a translator
 

@@ -482,3 +482,19 @@ Each game's limits are given by `ventris games`. What follows is what else a pac
   fourth for no), the label over what the party has, and the count beside them (`menu.863884`, `%8dコ`). A
   label with a `%` in it is a format the game fills in before drawing it, and keeps the game's own
   conversions (`%8d`), in the same order.
+
+### Warship Gunner 2 Portable (`wg2p-psp`)
+
+- Four bodies of text can be translated and rebuilt: `menus` (`dat-14`..`dat-43`), `tutorials` (`dat-27`,
+  `dat-38`, `dat-40`), `ships` (`ships-28`..`ships-39`), and `story` (`bev-339`..`bev-422`).
+- Strings in `menus`, `tutorials`, and `story` may grow, and are not wrapped to the screen automatically:
+  put line breaks in the pack where a line would run past its box, and check it in PPSSPP. Keep the game's
+  inline `#` and `~` formatting codes (such as `#c...`, `#U...`, `~p...`) as written.
+- Each ship blueprint name in `ships` fits in a fixed 24-byte slot: up to 24 narrow Latin letters, or 12
+  Japanese or other two-byte characters.
+- Plain ASCII (`0x20`–`0x7E`) uses the game's own narrow half-width font. Accented Latin letters are drawn
+  narrow from `dejavu-condensed-bold` into 65 unused half-width slots in `CHR.BIN`; non-Latin characters
+  the game's font lacks are drawn into unused two-byte Shift-JIS slots.
+- When a pack changes any string, the build zeroes the disc's pre-baked stream cache (`MCB0.BLN`) so the
+  game reads the rebuilt archives directly. Start from power-on in PPSSPP when testing a build, since a
+  saved state holds the old font and archive offsets.
