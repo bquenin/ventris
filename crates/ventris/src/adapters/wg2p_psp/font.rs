@@ -283,13 +283,13 @@ pub fn allocate_custom_glyphs(
             free_wide.push((code, idx));
         }
     };
-    for idx in 1007..1410 {
-        if font.offsets[idx] == blank_off {
+    for (idx, &off) in font.offsets.iter().enumerate().take(1410).skip(1007) {
+        if off == blank_off {
             push_wide(idx);
         }
     }
-    for idx in 1..693 {
-        if font.offsets[idx] == blank_off {
+    for (idx, &off) in font.offsets.iter().enumerate().take(693).skip(1) {
+        if off == blank_off {
             push_wide(idx);
         }
     }
