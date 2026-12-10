@@ -147,27 +147,43 @@ def _remaining(deadline: float, what: str) -> float:
     return left
 
 
+def _normalize_psp_addr(addr: int) -> int:
+    """Mirror PPSSPP's ``Breakpoints.cpp`` ``NotCached`` alias normalization."""
+    val = addr & 0xFFFFFFFF
+    if (val & 0x3F800000) == 0x04000000:
+        return val & ~0x40600000
+    return val & ~0xC0000000
+
+
 def _merge_watch_ranges(
     read_ranges: list[tuple[int, int]],
     write_ranges: list[tuple[int, int]],
 ) -> list[tuple[int, int, bool, bool]]:
     """Merge inclusive ``(start, end)`` read/write ranges into disjoint half-open watches.
 
-    PPSSPP checks only the first intersecting watch for a multi-byte access (up to 16 bytes for
-    VFPU loads/stores). Any overlapping or near-adjacent (< 16 bytes apart) ranges are therefore
-    merged into a single watch carrying the union of their read/write flags so cross-boundary
-    accesses are never dropped, and ``_write_hits`` filters delivered hits back to the caller's
-    exact requested ranges.
+    PPSSPP normalizes cached/uncached/VRAM-mirror aliases and checks only the first intersecting
+    watch for a multi-byte access (up to 16 bytes for VFPU loads/stores). Ranges are normalized the
+    same way, overlapping or near-adjacent (< 16 bytes apart) ranges are merged with the union of
+    their read/write flags so cross-boundary accesses are never dropped, and ``_write_hits`` filters
+    delivered hits back to the caller's exact requested ranges.
     """
     spans: list[tuple[int, int, bool, bool]] = []
     for start, end in read_ranges:
         if end >= 0x1_0000_0000:
             raise ProbeError(f"watch range {start:08x}-{end:08x} exceeds 32-bit address space")
-        spans.append((start, end + 1, True, False))
+        norm = _normalize_psp_addr(start)
+        length = end - start + 1
+        if norm + length > 0x1_0000_0000:
+            raise ProbeError(f"watch range {start:08x}-{end:08x} exceeds 32-bit address space")
+        spans.append((norm, norm + length, True, False))
     for start, end in write_ranges:
         if end >= 0x1_0000_0000:
             raise ProbeError(f"watch range {start:08x}-{end:08x} exceeds 32-bit address space")
-        spans.append((start, end + 1, False, True))
+        norm = _normalize_psp_addr(start)
+        length = end - start + 1
+        if norm + length > 0x1_0000_0000:
+            raise ProbeError(f"watch range {start:08x}-{end:08x} exceeds 32-bit address space")
+        spans.append((norm, norm + length, False, True))
     if not spans:
         return []
 
@@ -512,6 +528,9 @@ def _write_hits(
     missed: int = 0,
     ranges: list[tuple[int, int]] | None = None,
 ) -> None:
+    norm_ranges = (
+        [(_normalize_psp_addr(s), _normalize_psp_addr(s) + (e - s + 1)) for s, e in ranges] if ranges else None
+    )
     counts: dict[tuple[int, str], list[int]] = defaultdict(list)
     for item in hits:
         hit = item.get("hit", {})
@@ -521,7 +540,8 @@ def _write_hits(
             continue
         addr = int(hit.get("address", 0))
         size = max(1, int(hit.get("size", 1)))
-        if ranges is not None and not any(addr < end + 1 and addr + size > start for start, end in ranges):
+        norm_addr = _normalize_psp_addr(addr)
+        if norm_ranges is not None and not any(norm_addr < re and norm_addr + size > rs for rs, re in norm_ranges):
             continue
         counts[(hit.get("pc", 0), hit.get("source", ""))].append(addr)
     delivered = sum(len(v) for v in counts.values())
