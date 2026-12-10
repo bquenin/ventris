@@ -17,7 +17,7 @@ procedure and its guardrails; the facts are there, and they win where the two di
 - `CONTRIBUTING.md`: the ground rules, the checks a pull request passes, what an adapter's pull request
   shows.
 - `docs/adding-a-game.md`: the guide, in the order the work is done, with the workbench's tools, the
-  emulators, the two existing adapters as worked examples, and Scope.
+  emulators, the existing adapters as worked examples, and Scope.
 - `crates/ventris/src/adapter.rs`: the contract. Its module comment states the three promises an adapter
   keeps; the comments on `Adapter` and `TextKind` say what each part means.
 - The top of `crates/ventris/src/adapters/mod.rs`: what each part of an adapter says, and the shared
@@ -120,7 +120,9 @@ look at the screen.
   for each pair, and gives proportional text. Put what is about the console and not the game (encoding
   its instructions, placing code in its executable, hooking a routine) under `platforms/`, so the next
   game on that console reuses it. Schemes that pack letters into the game's fixed cells come after, when
-  a renderer is shown not to be possible.
+  a renderer is shown not to be possible. Where a game already draws narrow half-width letters natively (or
+  the console's executable is encrypted, as on PSP `~PSP` `EBOOT.BIN`), extending its native half-width
+  font table achieves even narrow text without hooking code.
 - **No room is not a reason to give up a renderer.** When the game has no room for its code, its glyphs
   or its buffers, give it new room rather than squeezing. Code and glyphs can go where they are only
   read: on the Super Famicom, a part of the ROM added by the build (Tales of Phantasia's renderer lives
@@ -147,16 +149,17 @@ look at the screen.
   `-- --nocapture` and see that no `skipped:` line names your game.
 - A new adapter changes what other tests count: the list in `adapters::ALL`'s test, the number of games in
   `ventris find`'s output (`crates/ventris/tests/cli.rs`, `docs/commands.md`), the app's list of games
-  (`app/src-tauri/src/lib.rs`), and the table of games in the README.
+  (`app/src-tauri/src/lib.rs`, `app/src-tauri/src/library.rs`), the table of games in the README, and the
+  game notes in `docs/playing.md` and `docs/packs.md`.
 - Run the checks in `CONTRIBUTING.md`, "Checks".
 
 ## 5. Look at the screen
 
 A change to what the game shows is not done until it has been seen in a screenshot from an emulator.
 Build with a few changed strings of your own in each kind of text that can be inserted, and look at each
-where the game shows it. When the font changed, start from power-on: a saved state carries the video
-memory, and with it the old font. If you cannot run the emulator, say so and tell the user what to look
-at and where.
+where the game shows it. Start from power-on whenever the font changed, files moved on disc or cartridge,
+or a disc cache was cleared: a saved state carries video memory, open file offsets, and old cache entries.
+If you cannot run the emulator, say so and tell the user what to look at and where.
 
 ## 6. The pull request
 
