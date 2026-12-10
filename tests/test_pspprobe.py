@@ -44,6 +44,10 @@ def test_merge_watch_ranges_inclusive_and_union_overlap(tmp_path: Path) -> None:
         (0x09000000, 4, True, False),
         (0x09000100, 4, False, True),
     ]
+    # VRAM ranges ending at the 2 MiB mirror boundary serialize at the top mirror (ending at 0x04800000)
+    # so PPSSPP's NotCached(end) does not wrap back to 0x04000000.
+    assert pspprobe._merge_watch_ranges([(0x04700000, 0x047FFFFF)], []) == [(0x04700000, 0x00100000, True, False)]
+    assert pspprobe._merge_watch_ranges([(0x04000000, 0x041FFFFF)], []) == [(0x04600000, 0x00200000, True, False)]
     # _write_hits filters back to requested ranges while keeping cross-boundary and aliased hits.
     out = tmp_path / "reads.txt"
     hits = [

@@ -155,6 +155,41 @@ def _normalize_psp_addr(addr: int) -> int:
     return val & ~0xC0000000
 
 
+def _canonical_spans(start: int, end: int) -> list[tuple[int, int]]:
+    """Convert an inclusive ``[start, end]`` range into canonical half-open spans.
+
+    VRAM mirrors every 2 MiB across ``0x04000000..0x047FFFFF`` (and uncached ``0x44000000..``);
+    a range crossing a 2 MiB mirror boundary wraps cleanly within ``[0x04000000, 0x04200000)``.
+    """
+    if end >= 0x1_0000_0000:
+        raise ProbeError(f"watch range {start:08x}-{end:08x} exceeds 32-bit address space")
+    norm_start = _normalize_psp_addr(start)
+    length = end - start + 1
+    if (start & 0x3F800000) == 0x04000000 and (end & 0x3F800000) == 0x04000000:
+        if length >= 0x00200000:
+            return [(0x04000000, 0x04200000)]
+        offset = norm_start - 0x04000000
+        if offset + length <= 0x00200000:
+            return [(norm_start, norm_start + length)]
+        return [(norm_start, 0x04200000), (0x04000000, 0x04000000 + offset + length - 0x00200000)]
+    if norm_start + length > 0x1_0000_0000:
+        raise ProbeError(f"watch range {start:08x}-{end:08x} exceeds 32-bit address space")
+    return [(norm_start, norm_start + length)]
+
+
+def _serialize_watch_span(start: int, end: int) -> tuple[int, int]:
+    """Convert a canonical half-open span ``[start, end)`` to ``(address, size)`` for PPSSPP.
+
+    PPSSPP normalizes both ``start`` and exclusive ``end`` with ``NotCached``. A VRAM range ending
+    at ``0x04200000`` would normalize its end to ``0x04000000`` (below ``start``) and never match;
+    shifting it to the top VRAM mirror (``+0x00600000``, ending at ``0x04800000``) keeps
+    ``NotCached(start) == start`` while ``NotCached(0x04800000) == 0x04800000`` stays above VRAM.
+    """
+    if 0x04000000 <= start < end == 0x04200000:
+        return start + 0x00600000, end - start
+    return start, end - start
+
+
 def _merge_watch_ranges(
     read_ranges: list[tuple[int, int]],
     write_ranges: list[tuple[int, int]],
@@ -169,21 +204,11 @@ def _merge_watch_ranges(
     """
     spans: list[tuple[int, int, bool, bool]] = []
     for start, end in read_ranges:
-        if end >= 0x1_0000_0000:
-            raise ProbeError(f"watch range {start:08x}-{end:08x} exceeds 32-bit address space")
-        norm = _normalize_psp_addr(start)
-        length = end - start + 1
-        if norm + length > 0x1_0000_0000:
-            raise ProbeError(f"watch range {start:08x}-{end:08x} exceeds 32-bit address space")
-        spans.append((norm, norm + length, True, False))
+        for s, e in _canonical_spans(start, end):
+            spans.append((s, e, True, False))
     for start, end in write_ranges:
-        if end >= 0x1_0000_0000:
-            raise ProbeError(f"watch range {start:08x}-{end:08x} exceeds 32-bit address space")
-        norm = _normalize_psp_addr(start)
-        length = end - start + 1
-        if norm + length > 0x1_0000_0000:
-            raise ProbeError(f"watch range {start:08x}-{end:08x} exceeds 32-bit address space")
-        spans.append((norm, norm + length, False, True))
+        for s, e in _canonical_spans(start, end):
+            spans.append((s, e, False, True))
     if not spans:
         return []
 
@@ -198,7 +223,11 @@ def _merge_watch_ranges(
             merged[-1] = (prev_start, max(prev_end, end), prev_r or want_r, prev_w or want_w)
         else:
             merged.append((start, end, want_r, want_w))
-    return [(start, end - start, want_r, want_w) for start, end, want_r, want_w in merged]
+    out: list[tuple[int, int, bool, bool]] = []
+    for start, end, want_r, want_w in merged:
+        addr, size = _serialize_watch_span(start, end)
+        out.append((addr, size, want_r, want_w))
+    return out
 
 
 def _plan_dumps(raw_dumps: list[str]) -> dict[int, list[tuple[str, int, int]]]:
@@ -528,9 +557,7 @@ def _write_hits(
     missed: int = 0,
     ranges: list[tuple[int, int]] | None = None,
 ) -> None:
-    norm_ranges = (
-        [(_normalize_psp_addr(s), _normalize_psp_addr(s) + (e - s + 1)) for s, e in ranges] if ranges else None
-    )
+    norm_ranges = [span for s, e in ranges for span in _canonical_spans(s, e)] if ranges else None
     counts: dict[tuple[int, str], list[int]] = defaultdict(list)
     for item in hits:
         hit = item.get("hit", {})
