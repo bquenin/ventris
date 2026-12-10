@@ -556,6 +556,7 @@ def _write_hits(
     kind: str,
     missed: int = 0,
     ranges: list[tuple[int, int]] | None = None,
+    incomplete_reason: str = "",
 ) -> None:
     norm_ranges = [span for s, e in ranges for span in _canonical_spans(s, e)] if ranges else None
     counts: dict[tuple[int, str], list[int]] = defaultdict(list)
@@ -572,8 +573,13 @@ def _write_hits(
             continue
         counts[(hit.get("pc", 0), hit.get("source", ""))].append(addr)
     delivered = sum(len(v) for v in counts.values())
+    reasons: list[str] = []
     if missed > 0:
-        header = f"# {kind} watch hits ({delivered} delivered; INCOMPLETE: {missed} breakpoint event(s) dropped)"
+        reasons.append(f"{missed} breakpoint event(s) dropped")
+    if incomplete_reason:
+        reasons.append(incomplete_reason)
+    if reasons:
+        header = f"# {kind} watch hits ({delivered} delivered; INCOMPLETE: {'; '.join(reasons)})"
     else:
         header = f"# {kind} watch hits ({delivered} total)"
     lines = [header]
@@ -791,13 +797,32 @@ def run(
                 )
                 missed_cpu = max(missed_cpu, max(0, server_cpu_hits - delivered_cpu_hits))
 
+            vram_caveat = (
+                "PPSSPP's IR backend may miss accesses ending at a 2 MiB VRAM mirror boundary"
+                if uses_vram_boundary
+                else ""
+            )
             if read_ranges:
                 reads_path = Path(f"{output}-reads.txt")
-                _write_hits(reads_path, session.breakpoint_hits, "read", missed=missed_mem, ranges=read_ranges)
+                _write_hits(
+                    reads_path,
+                    session.breakpoint_hits,
+                    "read",
+                    missed=missed_mem,
+                    ranges=read_ranges,
+                    incomplete_reason=vram_caveat,
+                )
                 written.append(reads_path)
             if write_ranges:
                 writes_path = Path(f"{output}-writes.txt")
-                _write_hits(writes_path, session.breakpoint_hits, "write", missed=missed_mem, ranges=write_ranges)
+                _write_hits(
+                    writes_path,
+                    session.breakpoint_hits,
+                    "write",
+                    missed=missed_mem,
+                    ranges=write_ranges,
+                    incomplete_reason=vram_caveat,
+                )
                 written.append(writes_path)
             if exec_addrs:
                 exec_path = Path(f"{output}-exec.txt")

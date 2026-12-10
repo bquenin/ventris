@@ -72,6 +72,9 @@ def test_write_hits_marks_incomplete_when_events_dropped(tmp_path: Path) -> None
     pspprobe._write_hits(out, hits, "read", missed=12)
     text = out.read_text(encoding="utf-8")
     assert "INCOMPLETE: 12 breakpoint event(s) dropped" in text
+    pspprobe._write_hits(out, [], "read", incomplete_reason="VRAM mirror boundary")
+    text2 = out.read_text(encoding="utf-8")
+    assert "0 delivered; INCOMPLETE: VRAM mirror boundary" in text2
 
 
 def test_normalize_button() -> None:
