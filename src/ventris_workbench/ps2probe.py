@@ -184,7 +184,9 @@ def button_changes(
             changes.setdefault(frame, []).extend((name, pressed) for name in buttons)
 
     for index, (start, kind, buttons) in enumerate(parsed):
-        until = parsed[index + 1][0] if index + 1 < len(parsed) else frames
+        if start >= frames:
+            break
+        until = min(parsed[index + 1][0], frames) if index + 1 < len(parsed) else frames
         if kind == "press":
             change(start, buttons, True)
             change(min(start + PRESS_FRAMES, until), buttons, False)

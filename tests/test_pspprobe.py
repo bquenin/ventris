@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from ventris_workbench import pspprobe
-from ventris_workbench.ps2probe import ProbeError
+from ventris_workbench.ps2probe import ProbeError, button_changes
 
 
 def test_parse_dump_named_and_explicit() -> None:
@@ -19,6 +19,42 @@ def test_parse_dump_named_and_explicit() -> None:
 def test_parse_dump_rejects_invalid(bad: str) -> None:
     with pytest.raises(ProbeError):
         pspprobe.parse_dump(bad)
+
+
+def test_plan_dumps_disambiguates_colliding_lengths_and_rejects_duplicates() -> None:
+    planned = pspprobe._plan_dumps(["08804000:10@60", "08804000:20@60", "ram@60"])
+    assert planned[60] == [
+        ("08804000-10", 0x08804000, 0x10),
+        ("08804000-20", 0x08804000, 0x20),
+        ("ram", 0x08800000, 0x01800000),
+    ]
+    with pytest.raises(ProbeError, match="duplicate dump"):
+        pspprobe._plan_dumps(["08804000:10@60", "08804000:10@60"])
+
+
+def test_merge_watch_ranges_inclusive_and_disjoint_overlap() -> None:
+    # Single inclusive range includes its last byte.
+    assert pspprobe._merge_watch_ranges([(0x09000000, 0x09000004)], []) == [(0x09000000, 5, True, False)]
+    # Partial read/write overlap splits into 3 disjoint segments with combined RW in the middle.
+    segs = pspprobe._merge_watch_ranges([(0x09000000, 0x09000100)], [(0x09000040, 0x09000080)])
+    assert segs == [
+        (0x09000000, 0x40, True, False),
+        (0x09000040, 0x41, True, True),
+        (0x09000081, 0x80, True, False),
+    ]
+
+
+def test_mash_expansion_clamped_to_frames() -> None:
+    changes = button_changes(["0:mash:start", "1000000000000:none"], 60, names=pspprobe.BUTTONS)
+    assert changes and max(changes) < 60
+
+
+def test_write_hits_marks_incomplete_when_events_dropped(tmp_path: Path) -> None:
+    out = tmp_path / "reads.txt"
+    hits = [{"hit": {"kind": "memory", "access": "read", "pc": 0x08810000, "address": 0x09000000, "source": ""}}]
+    pspprobe._write_hits(out, hits, "read", missed=12)
+    text = out.read_text(encoding="utf-8")
+    assert "INCOMPLETE: 12 breakpoint event(s) dropped" in text
 
 
 def test_normalize_button() -> None:
@@ -35,6 +71,8 @@ def test_resolve_save_path() -> None:
     assert pspprobe._resolve_save_path("work/wg2p/title.ppst", out) == Path("work/wg2p/title.ppst")
 
 
-def test_run_rejects_missing_game(tmp_path: Path) -> None:
+def test_run_rejects_missing_game_and_bad_timeout(tmp_path: Path) -> None:
     with pytest.raises(pspprobe.PpssppError, match="game image not found"):
         pspprobe.run(tmp_path / "missing.iso", tmp_path / "out", pspprobe.Plan(frames=10))
+    with pytest.raises(ProbeError, match="timeout must be positive"):
+        pspprobe.run(tmp_path / "missing.iso", tmp_path / "out", pspprobe.Plan(frames=10), timeout=0)

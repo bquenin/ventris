@@ -16,7 +16,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{Error, Result, at};
 use crate::platform::{Glance, Image, Label, Platform};
@@ -156,6 +157,26 @@ fn peek_label(path: &Path) -> Option<Label> {
     label_from_sfo(&sfo)
 }
 
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Create a unique sibling temporary file beside `output` so writing never truncates `output`
+/// (including if `output` is a hard link to the source image).
+fn create_sibling_temp(output: &Path) -> Result<(PathBuf, File)> {
+    let parent = output.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let stem = output.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
+    let pid = std::process::id();
+    for _ in 0..1024 {
+        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{stem}.ventris-tmp-{pid}-{seq}"));
+        match OpenOptions::new().read(true).write(true).create_new(true).open(&candidate) {
+            Ok(file) => return Ok((candidate, file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(at(&candidate)(err)),
+        }
+    }
+    image_error(format!("could not create a temporary file beside {}", output.display()))
+}
+
 /// Write a copy of a PSP ISO to `output` with in-place byte patches and/or whole-file replacements.
 ///
 /// `patches` are `(file name, offset in file, bytes)` written over bytes of files that are not in
@@ -206,8 +227,7 @@ pub fn write_image(
     }
 
     let mut source = File::open(&disc.path).map_err(at(&disc.path))?;
-    let mut out =
-        OpenOptions::new().read(true).write(true).create(true).truncate(true).open(output).map_err(at(output))?;
+    let (temp_path, mut out) = create_sibling_temp(output)?;
     let written = (|| -> Result<()> {
         let mut buffer = vec![0; CHUNK];
         loop {
@@ -215,7 +235,7 @@ pub fn write_image(
             if count == 0 {
                 break;
             }
-            out.write_all(&buffer[..count]).map_err(at(output))?;
+            out.write_all(&buffer[..count]).map_err(at(&temp_path))?;
         }
         let mut next_sector = image_size / SECTOR;
         for (name, data) in replacements {
@@ -225,51 +245,58 @@ pub fn write_image(
             let new_sectors = sectors_for(new_size);
             let record_pos = disc.records[*name];
             if new_sectors <= old_sectors {
-                out.seek(SeekFrom::Start(u64::from(old_sector) * SECTOR)).map_err(at(output))?;
-                out.write_all(data).map_err(at(output))?;
+                out.seek(SeekFrom::Start(u64::from(old_sector) * SECTOR)).map_err(at(&temp_path))?;
+                out.write_all(data).map_err(at(&temp_path))?;
                 let pad = (new_size.wrapping_neg() % SECTOR) as usize;
                 if pad > 0 {
-                    out.write_all(&vec![0; pad]).map_err(at(output))?;
+                    out.write_all(&vec![0; pad]).map_err(at(&temp_path))?;
                 }
                 if new_size != u64::from(old_size) {
-                    out.seek(SeekFrom::Start(record_pos + RECORD_SIZE)).map_err(at(output))?;
-                    out.write_all(&both_ways(new_size as u32)).map_err(at(output))?;
+                    out.seek(SeekFrom::Start(record_pos + RECORD_SIZE)).map_err(at(&temp_path))?;
+                    out.write_all(&both_ways(new_size as u32)).map_err(at(&temp_path))?;
                 }
             } else {
                 let Ok(new_sector) = u32::try_from(next_sector) else {
                     return image_error(format!("the image would exceed 4 GiB sectors appending {name}"));
                 };
-                out.seek(SeekFrom::Start(next_sector * SECTOR)).map_err(at(output))?;
-                out.write_all(data).map_err(at(output))?;
+                out.seek(SeekFrom::Start(next_sector * SECTOR)).map_err(at(&temp_path))?;
+                out.write_all(data).map_err(at(&temp_path))?;
                 let pad = (new_size.wrapping_neg() % SECTOR) as usize;
                 if pad > 0 {
-                    out.write_all(&vec![0; pad]).map_err(at(output))?;
+                    out.write_all(&vec![0; pad]).map_err(at(&temp_path))?;
                 }
                 next_sector += new_sectors;
-                out.seek(SeekFrom::Start(record_pos + RECORD_SECTOR)).map_err(at(output))?;
-                out.write_all(&both_ways(new_sector)).map_err(at(output))?;
-                out.seek(SeekFrom::Start(record_pos + RECORD_SIZE)).map_err(at(output))?;
-                out.write_all(&both_ways(new_size as u32)).map_err(at(output))?;
+                out.seek(SeekFrom::Start(record_pos + RECORD_SECTOR)).map_err(at(&temp_path))?;
+                out.write_all(&both_ways(new_sector)).map_err(at(&temp_path))?;
+                out.seek(SeekFrom::Start(record_pos + RECORD_SIZE)).map_err(at(&temp_path))?;
+                out.write_all(&both_ways(new_size as u32)).map_err(at(&temp_path))?;
             }
         }
         if next_sector != image_size / SECTOR {
             let Ok(recorded_sectors) = u32::try_from(next_sector) else {
                 return image_error(format!("the image would be {next_sector} sectors, more than a disc can be"));
             };
-            out.seek(SeekFrom::Start(VOLUME_SECTOR * SECTOR + VOLUME_SIZE)).map_err(at(output))?;
-            out.write_all(&both_ways(recorded_sectors)).map_err(at(output))?;
+            out.seek(SeekFrom::Start(VOLUME_SECTOR * SECTOR + VOLUME_SIZE)).map_err(at(&temp_path))?;
+            out.write_all(&both_ways(recorded_sectors)).map_err(at(&temp_path))?;
         }
         for (place, data) in places {
-            out.seek(SeekFrom::Start(place)).map_err(at(output))?;
-            out.write_all(data).map_err(at(output))?;
+            out.seek(SeekFrom::Start(place)).map_err(at(&temp_path))?;
+            out.write_all(data).map_err(at(&temp_path))?;
         }
+        out.flush().map_err(at(&temp_path))?;
         Ok(())
     })();
     drop(out);
-    if written.is_err() {
-        let _ = fs::remove_file(output);
+    drop(source);
+    if let Err(err) = written {
+        let _ = fs::remove_file(&temp_path);
+        return Err(err);
     }
-    written
+    if let Err(err) = fs::rename(&temp_path, output) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(at(output)(err));
+    }
+    Ok(())
 }
 
 /// PlayStation Portable UMD disc images.
@@ -492,5 +519,14 @@ mod tests {
         assert_eq!(built2.files["PSP_GAME/USRDIR/A.BIN"], (22, 512));
         assert_eq!(built2.read_from("PSP_GAME/USRDIR/A.BIN", 0).unwrap(), small_a);
         assert_eq!(fs::metadata(&in_place).unwrap().len(), fs::metadata(&umd).unwrap().len());
+
+        // Writing to a hard link of the source replaces the link without truncating the source.
+        let link = folder.path().join("link.iso");
+        fs::hard_link(&umd, &link).unwrap();
+        let orig_bytes = fs::read(&umd).unwrap();
+        write_image(&disc, &link, &[("PSP_GAME/USRDIR/B.BIN", 10, b"WORLD".to_vec())], &[]).unwrap();
+        assert!(fs::read(&umd).unwrap() == orig_bytes);
+        let built3 = Disc::open(&link).unwrap();
+        assert_eq!(built3.read("PSP_GAME/USRDIR/B.BIN", 10, 5).unwrap(), b"WORLD");
     }
 }

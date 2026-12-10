@@ -15,6 +15,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import hashlib
+import itertools
 import json
 import os
 import socket
@@ -130,14 +131,87 @@ def _find_emulator(explicit: Path | None) -> Path:
     if explicit is not None:
         if not explicit.is_file():
             raise PpssppError(f"PPSSPPHeadless not found at {explicit}")
-        return explicit
+        return explicit.resolve()
     env = os.environ.get(EMULATOR_VARIABLE, "").strip()
     if env:
         path = Path(env)
         if not path.is_file():
             raise PpssppError(f"{EMULATOR_VARIABLE} points to {path}, which does not exist")
-        return path
+        return path.resolve()
     raise PpssppError(f"set {EMULATOR_VARIABLE} or pass --emulator to name PPSSPPHeadless")
+
+
+def _remaining(deadline: float, what: str) -> float:
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise PpssppError(f"timed out {what}")
+    return left
+
+
+def _merge_watch_ranges(
+    read_ranges: list[tuple[int, int]],
+    write_ranges: list[tuple[int, int]],
+) -> list[tuple[int, int, bool, bool]]:
+    """Split inclusive ``(start, end)`` read/write ranges into disjoint half-open segments.
+
+    Returns ``(address, size, read, write)`` tuples so overlapping read and write watches share a
+    single combined breakpoint on their intersection instead of one masking the other in PPSSPP.
+    """
+    r_spans: list[tuple[int, int]] = []
+    for start, end in read_ranges:
+        if end >= 0x1_0000_0000:
+            raise ProbeError(f"watch range {start:08x}-{end:08x} exceeds 32-bit address space")
+        r_spans.append((start, end + 1))
+    w_spans: list[tuple[int, int]] = []
+    for start, end in write_ranges:
+        if end >= 0x1_0000_0000:
+            raise ProbeError(f"watch range {start:08x}-{end:08x} exceeds 32-bit address space")
+        w_spans.append((start, end + 1))
+
+    points = sorted({pt for span in (*r_spans, *w_spans) for pt in span})
+    raw_segments: list[tuple[int, int, bool, bool]] = []
+    for a, b in itertools.pairwise(points):
+        want_r = any(s <= a and b <= e for s, e in r_spans)
+        want_w = any(s <= a and b <= e for s, e in w_spans)
+        if not (want_r or want_w):
+            continue
+        if raw_segments and raw_segments[-1][0] + raw_segments[-1][1] == a and raw_segments[-1][2:] == (want_r, want_w):
+            prev_addr, prev_size, _, _ = raw_segments[-1]
+            raw_segments[-1] = (prev_addr, prev_size + (b - a), want_r, want_w)
+        else:
+            raw_segments.append((a, b - a, want_r, want_w))
+    return raw_segments
+
+
+def _plan_dumps(raw_dumps: list[str]) -> dict[int, list[tuple[str, int, int]]]:
+    """Parse ``--dump`` arguments and disambiguate colliding names at the same frame."""
+    parsed = [parse_dump(item) for item in raw_dumps]
+    seen_exact: set[tuple[int, int, int]] = set()
+    name_counts: dict[tuple[int, str], int] = defaultdict(int)
+    for frame, name, addr, size in parsed:
+        key = (frame, addr, size)
+        if key in seen_exact:
+            raise ProbeError(f"duplicate dump at frame {frame} for {addr:08x}:{size:x}")
+        seen_exact.add(key)
+        name_counts[(frame, name)] += 1
+
+    by_frame: dict[int, list[tuple[str, int, int]]] = defaultdict(list)
+    for frame, name, addr, size in parsed:
+        label = f"{name}-{size:x}" if name_counts[(frame, name)] > 1 else name
+        by_frame[frame].append((label, addr, size))
+    return by_frame
+
+
+def _read_log_tail(log_file: object, limit: int = 4096) -> str:
+    """Read a bounded diagnostic tail from the child process log file."""
+    try:
+        log_file.flush()  # type: ignore[attr-defined]
+        log_file.seek(0, os.SEEK_END)  # type: ignore[attr-defined]
+        size = log_file.tell()  # type: ignore[attr-defined]
+        log_file.seek(max(0, size - limit), os.SEEK_SET)  # type: ignore[attr-defined]
+        return log_file.read().decode("utf-8", "replace").strip()  # type: ignore[attr-defined]
+    except OSError:
+        return ""
 
 
 class _WebSocket:
@@ -169,9 +243,14 @@ class _WebSocket:
             self.close()
             raise PpssppError("WebSocket handshake returned an unexpected Sec-WebSocket-Accept")
 
-    def _read_exact(self, n: int) -> bytes:
+    def _read_exact(self, n: int, deadline: float | None = None) -> bytes:
         while len(self._buf) < n:
-            chunk = self._sock.recv(max(4096, n - len(self._buf)))
+            if deadline is not None:
+                self._sock.settimeout(_remaining(deadline, "reading from PPSSPP debugger"))
+            try:
+                chunk = self._sock.recv(max(4096, n - len(self._buf)))
+            except TimeoutError as err:
+                raise PpssppError("timed out reading from PPSSPP debugger") from err
             if not chunk:
                 raise PpssppError("PPSSPP closed the WebSocket connection")
             self._buf.extend(chunk)
@@ -179,7 +258,7 @@ class _WebSocket:
         del self._buf[:n]
         return out
 
-    def _read_until(self, marker: bytes) -> bytes:
+    def _read_until(self, marker: bytes, deadline: float | None = None) -> bytes:
         while True:
             idx = self._buf.find(marker)
             if idx != -1:
@@ -187,12 +266,19 @@ class _WebSocket:
                 out = bytes(self._buf[:end])
                 del self._buf[:end]
                 return out
-            chunk = self._sock.recv(4096)
+            if deadline is not None:
+                self._sock.settimeout(_remaining(deadline, "completing WebSocket handshake"))
+            try:
+                chunk = self._sock.recv(4096)
+            except TimeoutError as err:
+                raise PpssppError("timed out completing WebSocket handshake") from err
             if not chunk:
                 raise PpssppError("PPSSPP closed the connection during WebSocket handshake")
             self._buf.extend(chunk)
 
-    def send_text(self, text: str) -> None:
+    def send_text(self, text: str, deadline: float | None = None) -> None:
+        if deadline is not None:
+            self._sock.settimeout(_remaining(deadline, "sending to PPSSPP debugger"))
         self._send_frame(0x1, text.encode("utf-8"))
 
     def _send_frame(self, opcode: int, payload: bytes) -> None:
@@ -211,27 +297,26 @@ class _WebSocket:
         masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
         self._sock.sendall(bytes(header) + masked)
 
-    def recv_text(self, timeout: float | None = None) -> str:
+    def recv_text(self, deadline: float) -> str:
         old = self._sock.gettimeout()
-        if timeout is not None:
-            self._sock.settimeout(timeout)
         try:
             chunks: list[bytes] = []
             while True:
-                b0, b1 = self._read_exact(2)
+                b0, b1 = self._read_exact(2, deadline)
                 fin = (b0 & 0x80) != 0
                 opcode = b0 & 0x0F
                 masked = (b1 & 0x80) != 0
                 length = b1 & 0x7F
                 if length == 126:
-                    length = struct.unpack("!H", self._read_exact(2))[0]
+                    length = struct.unpack("!H", self._read_exact(2, deadline))[0]
                 elif length == 127:
-                    length = struct.unpack("!Q", self._read_exact(8))[0]
-                mask = self._read_exact(4) if masked else b""
-                data = self._read_exact(length) if length else b""
+                    length = struct.unpack("!Q", self._read_exact(8, deadline))[0]
+                mask = self._read_exact(4, deadline) if masked else b""
+                data = self._read_exact(length, deadline) if length else b""
                 if masked:
                     data = bytes(b ^ mask[i & 3] for i, b in enumerate(data))
                 if opcode == 0x9:  # ping
+                    self._sock.settimeout(_remaining(deadline, "replying to ping"))
                     self._send_frame(0xA, data)
                     continue
                 if opcode == 0xA:  # pong
@@ -243,8 +328,7 @@ class _WebSocket:
                     if fin:
                         return b"".join(chunks).decode("utf-8", "replace")
         finally:
-            if timeout is not None:
-                self._sock.settimeout(old)
+            self._sock.settimeout(old)
 
     def close(self) -> None:
         with contextlib.suppress(OSError):
@@ -254,11 +338,14 @@ class _WebSocket:
 class PpssppSession:
     """High-level driver for a running ``PPSSPPHeadless --debugger=PORT`` process."""
 
-    def __init__(self, ws: _WebSocket) -> None:
+    def __init__(self, ws: _WebSocket, deadline: float) -> None:
         self._ws = ws
+        self.deadline = deadline
         self._seq = 0
         self.stepping = False
         self.breakpoint_hits: list[dict] = []
+        self.dropped_breakpoint_events = 0
+        self._last_hit_sequence = 0
         self.logs: list[dict] = []
         self._pending_stepping: list[dict] = []
 
@@ -274,20 +361,24 @@ class PpssppSession:
         elif event == "cpu.resume":
             self.stepping = False
         elif event == "cpu.breakpoint.hit":
+            seq = msg.get("sequence")
+            if isinstance(seq, (int, float)):
+                seq_int = int(seq)
+                if seq_int > self._last_hit_sequence + 1:
+                    self.dropped_breakpoint_events += seq_int - self._last_hit_sequence - 1
+                self._last_hit_sequence = max(self._last_hit_sequence, seq_int)
             self.breakpoint_hits.append(msg)
         elif event == "log":
             self.logs.append(msg)
 
-    def request(self, event: str, timeout: float = 60.0, **params: object) -> dict:
+    def request(self, event: str, **params: object) -> dict:
+        _remaining(self.deadline, f"before sending {event}")
         ticket = self._next_ticket()
         payload = {"event": event, "ticket": ticket, **params}
-        self._ws.send_text(json.dumps(payload))
-        deadline = time.monotonic() + timeout
+        self._ws.send_text(json.dumps(payload), deadline=self.deadline)
         while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise PpssppError(f"timed out waiting for reply to {event}")
-            msg = json.loads(self._ws.recv_text(timeout=remaining))
+            _remaining(self.deadline, f"waiting for reply to {event}")
+            msg = json.loads(self._ws.recv_text(deadline=self.deadline))
             if msg.get("ticket") == ticket:
                 if msg.get("event") == "error":
                     raise PpssppError(f"{event}: {msg.get('message', 'unknown error')}")
@@ -295,37 +386,47 @@ class PpssppSession:
             self._dispatch(msg)
 
     def send_nowait(self, event: str, **params: object) -> None:
-        self._ws.send_text(json.dumps({"event": event, **params}))
+        _remaining(self.deadline, f"before sending {event}")
+        self._ws.send_text(json.dumps({"event": event, **params}), deadline=self.deadline)
 
-    def wait_stepping(self, timeout: float = 60.0) -> dict:
+    def wait_stepping(self) -> dict:
         if self._pending_stepping:
             return self._pending_stepping.pop(0)
-        deadline = time.monotonic() + timeout
         while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise PpssppError("timed out waiting for cpu.stepping")
-            msg = json.loads(self._ws.recv_text(timeout=remaining))
+            _remaining(self.deadline, "waiting for cpu.stepping")
+            msg = json.loads(self._ws.recv_text(deadline=self.deadline))
             self._dispatch(msg)
             if self._pending_stepping:
                 return self._pending_stepping.pop(0)
 
-    def ensure_paused(self, timeout: float = 30.0) -> None:
-        status = self.request("cpu.status", timeout=timeout)
+    def ensure_paused(self) -> None:
+        status = self.request("cpu.status")
         if status.get("stepping"):
             self.stepping = True
             self._pending_stepping.clear()
             return
         self._pending_stepping.clear()
         self.send_nowait("cpu.stepping")
-        self.wait_stepping(timeout=timeout)
+        self.wait_stepping()
 
-    def advance_frames(self, frames: int, timeout: float = 120.0) -> None:
+    def advance_frames(self, frames: int) -> None:
         if frames <= 0:
             return
         self._pending_stepping.clear()
-        self.request("cpu.runUntilTime", timeout=timeout, relativeUs=frames * FRAME_US)
-        self.wait_stepping(timeout=timeout)
+        reply = self.request("cpu.runUntilTime", relativeUs=frames * FRAME_US)
+        target_us = reply.get("targetUs")
+        ev = self.wait_stepping()
+        reason = ev.get("reason")
+        if reason != "cpu.runUntilTime":
+            pc = ev.get("pc", 0)
+            raise PpssppError(
+                f"CPU stopped early (reason={reason or 'unknown'}, pc={pc:08x}) before advancing {frames} frames"
+            )
+        if isinstance(target_us, (int, float)):
+            status = self.request("cpu.status")
+            now_us = status.get("us")
+            if isinstance(now_us, (int, float)) and now_us < target_us:
+                raise PpssppError(f"CPU stopped early at {now_us:.0f}us before reaching requested {target_us:.0f}us")
 
     def set_buttons(self, pressed: set[str]) -> None:
         buttons = {btn: (btn in pressed) for btn in BUTTONS}
@@ -368,27 +469,27 @@ class PpssppSession:
         return regs
 
     def save_state(self, path: Path) -> None:
-        # Queued and completed on the next emulated frame.
-        self.request("game.state.save", path=str(path.resolve()))
-        self.advance_frames(1)
+        # Wait for the save to complete while paused so the probe clock does not advance and write
+        # failures surface immediately.
+        self.request("game.state.save", path=str(path.resolve()), wait=True)
 
     def load_state(self, path: Path) -> None:
-        self.request("game.state.load", path=str(path.resolve()))
-        self.advance_frames(1)
+        self.request("game.state.load", path=str(path.resolve()), wait=True)
 
     def close(self) -> None:
         self._ws.close()
 
 
-def _connect(port: int, proc: subprocess.Popen[bytes], deadline: float) -> PpssppSession:
+def _connect(port: int, proc: subprocess.Popen[bytes], log_file: object, deadline: float) -> PpssppSession:
     last_err: Exception | None = None
     while time.monotonic() < deadline:
         if proc.poll() is not None:
-            stderr = proc.stderr.read().decode("utf-8", "replace") if proc.stderr else ""
-            raise PpssppError(f"PPSSPPHeadless exited early ({proc.returncode}): {stderr.strip()}")
+            tail = _read_log_tail(log_file)
+            raise PpssppError(f"PPSSPPHeadless exited early ({proc.returncode}): {tail}")
         try:
-            ws = _WebSocket("127.0.0.1", port, "/debugger", timeout=10.0)
-            session = PpssppSession(ws)
+            left = _remaining(deadline, "connecting to PPSSPPHeadless")
+            ws = _WebSocket("127.0.0.1", port, "/debugger", timeout=min(10.0, left))
+            session = PpssppSession(ws, deadline=deadline)
             ver = session.request("version", name="ventris-workbench", version=__version__)
             if ver.get("pid") not in (None, proc.pid):
                 ws.close()
@@ -396,11 +497,13 @@ def _connect(port: int, proc: subprocess.Popen[bytes], deadline: float) -> Ppssp
             return session
         except (OSError, PpssppError) as err:
             last_err = err
-            time.sleep(0.1)
+            sleep_for = min(0.1, max(0.0, deadline - time.monotonic()))
+            if sleep_for > 0:
+                time.sleep(sleep_for)
     raise PpssppError(f"could not connect to PPSSPPHeadless on port {port}: {last_err}")
 
 
-def _write_hits(path: Path, hits: list[dict], kind: str) -> None:
+def _write_hits(path: Path, hits: list[dict], kind: str, missed: int = 0) -> None:
     counts: dict[tuple[int, str], list[int]] = defaultdict(list)
     for item in hits:
         hit = item.get("hit", {})
@@ -409,7 +512,12 @@ def _write_hits(path: Path, hits: list[dict], kind: str) -> None:
         if hit.get("access") != kind:
             continue
         counts[(hit.get("pc", 0), hit.get("source", ""))].append(hit.get("address", 0))
-    lines = [f"# {kind} watch hits ({sum(len(v) for v in counts.values())} total)"]
+    delivered = sum(len(v) for v in counts.values())
+    if missed > 0:
+        header = f"# {kind} watch hits ({delivered} delivered; INCOMPLETE: {missed} breakpoint event(s) dropped)"
+    else:
+        header = f"# {kind} watch hits ({delivered} total)"
+    lines = [header]
     for (pc, source), addrs in sorted(counts.items(), key=lambda kv: (-len(kv[1]), kv[0])):
         lo, hi = min(addrs), max(addrs)
         tag = f" ({source})" if source else ""
@@ -424,8 +532,12 @@ def _resolve_save_path(save_name: str, output: Path) -> Path:
     return save_path
 
 
-def _write_exec_log(path: Path, logs: list[dict]) -> None:
-    lines = [f"# execution trace ({len(logs)} log messages)"]
+def _write_exec_log(path: Path, logs: list[dict], missed: int = 0) -> None:
+    if missed > 0:
+        header = f"# execution trace ({len(logs)} log messages; INCOMPLETE: {missed} breakpoint event(s) dropped)"
+    else:
+        header = f"# execution trace ({len(logs)} log messages)"
+    lines = [header]
     for msg in logs:
         text = str(msg.get("message", "")).rstrip("\r\n")
         lines.append(text)
@@ -444,8 +556,12 @@ def run(
     """Run ``game`` in PPSSPPHeadless according to ``plan`` and return the written files."""
     if plan.frames < 0:
         raise ProbeError(f"frames must be non-negative, got {plan.frames}")
+    if timeout <= 0:
+        raise ProbeError(f"timeout must be positive, got {timeout}")
     if not game.is_file():
         raise PpssppError(f"game image not found: {game}")
+    if plan.state is not None and not plan.state.is_file():
+        raise PpssppError(f"saved state not found: {plan.state}")
     binary = _find_emulator(emulator)
 
     # Validate plan before launching the emulator.
@@ -466,12 +582,10 @@ def run(
             else:
                 held.discard(btn)
         changes[frame] = set(held)
-    dumps_by_frame: dict[int, list[tuple[str, int, int]]] = defaultdict(list)
-    for item in plan.dumps:
-        frame, name, addr, size = parse_dump(item)
-        dumps_by_frame[frame].append((name, addr, size))
+    dumps_by_frame = _plan_dumps(plan.dumps)
     read_ranges = [parse_range(r) for r in plan.reads]
     write_ranges = [parse_range(r) for r in plan.writes]
+    watch_segments = _merge_watch_ranges(read_ranges, write_ranges)
     exec_addrs = [parse_number(a, "an address") for a in plan.exec]
     save_target: tuple[Path, int] | None = None
     if plan.save:
@@ -485,18 +599,18 @@ def run(
 
     shots_set = set(plan.shots)
     regs_set = set(plan.registers)
-    has_watches = bool(read_ranges or write_ranges or exec_addrs)
-    cpu_core = plan.cpu or ("jit-ir" if (read_ranges or write_ranges) else "jit")
+    has_watches = bool(watch_segments or exec_addrs)
+    cpu_core = plan.cpu or ("jit-ir" if watch_segments else "jit")
 
     output.parent.mkdir(parents=True, exist_ok=True)
     port = _pick_port()
     temp_dir: tempfile.TemporaryDirectory[str] | None = None
     if portable is not None:
         portable.mkdir(parents=True, exist_ok=True)
-        memstick = portable
+        memstick = portable.resolve()
     else:
         temp_dir = tempfile.TemporaryDirectory(prefix="ventris-psp-")
-        memstick = Path(temp_dir.name)
+        memstick = Path(temp_dir.name).resolve()
 
     cmd = [
         str(binary),
@@ -505,123 +619,135 @@ def run(
         f"--graphics={plan.graphics}",
         f"--cpu={cpu_core}",
     ]
-    if plan.state is not None:
-        if not plan.state.is_file():
-            raise PpssppError(f"saved state not found: {plan.state}")
-        cmd.append(f"--state={plan.state.resolve()}")
+    if plan.real_time:
+        cmd.append("--realtime")
     cmd.append(str(game.resolve()))
 
-    proc = subprocess.Popen(
-        cmd,
-        cwd=binary.parent,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
+    deadline = time.monotonic() + timeout
     written: list[Path] = []
-    session: PpssppSession | None = None
-    try:
-        deadline = time.monotonic() + timeout
-        session = _connect(port, proc, min(deadline, time.monotonic() + 30.0))
-        # Wait until PPSSPP finishes booting and hits the initial debugger pause.
-        session.ensure_paused(timeout=30.0)
-        if not plan.real_time:
-            session.request("game.speed.set", fastForward=True)
-
-        # Collect every frame where an action needs to happen.
-        stops: set[int] = {plan.frames}
-        stops.update(changes.keys())
-        stops.update(shots_set)
-        stops.update(dumps_by_frame.keys())
-        stops.update(regs_set)
-        stops.update(pokes_by_frame.keys())
-        if save_target is not None:
-            stops.add(save_target[1])
-        if has_watches and plan.trace_from <= plan.frames:
-            stops.add(plan.trace_from)
-        stops = {f for f in stops if 0 <= f <= plan.frames}
-
-        watches_installed = False
-        current = 0
-        for target in sorted(stops):
-            if target > current:
-                session.advance_frames(target - current, timeout=max(5.0, deadline - time.monotonic()))
-                current = target
-            if target in pokes_by_frame:
-                for poke in pokes_by_frame[target]:
-                    session.write_memory(poke.address, poke.data())
-            if target in changes:
-                session.set_buttons(changes[target])
-            if has_watches and not watches_installed and target >= plan.trace_from:
-                for start, end in read_ranges:
-                    session.request(
-                        "memory.breakpoint.add",
-                        address=start,
-                        size=end - start,
-                        enabled=False,
-                        log=True,
-                        read=True,
-                        write=False,
-                    )
-                for start, end in write_ranges:
-                    session.request(
-                        "memory.breakpoint.add",
-                        address=start,
-                        size=end - start,
-                        enabled=False,
-                        log=True,
-                        read=False,
-                        write=True,
-                    )
-                for addr in exec_addrs:
-                    session.request(
-                        "cpu.breakpoint.add",
-                        address=addr,
-                        enabled=False,
-                        log=True,
-                        logFormat="pc={pc} a0={a0} a1={a1} a2={a2} a3={a3} v0={v0} v1={v1} sp={sp} ra={ra}",
-                    )
-                watches_installed = True
-            if target in shots_set:
-                shot_path = Path(f"{output}-shot-{target}.png")
-                session.screenshot(shot_path)
-                written.append(shot_path)
-            if target in dumps_by_frame:
-                for name, addr, size in dumps_by_frame[target]:
-                    dump_path = Path(f"{output}-{name}-{target}.bin")
-                    dump_path.write_bytes(session.read_memory(addr, size))
-                    written.append(dump_path)
-            if target in regs_set:
-                reg_path = Path(f"{output}-regs-{target}.txt")
-                lines = [f"{name:4s} = {val:08x}" for name, val in session.registers()]
-                reg_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-                written.append(reg_path)
-            if save_target is not None and target == save_target[1]:
-                save_target[0].parent.mkdir(parents=True, exist_ok=True)
-                session.save_state(save_target[0])
-                written.append(save_target[0])
-
-        if read_ranges:
-            reads_path = Path(f"{output}-reads.txt")
-            _write_hits(reads_path, session.breakpoint_hits, "read")
-            written.append(reads_path)
-        if write_ranges:
-            writes_path = Path(f"{output}-writes.txt")
-            _write_hits(writes_path, session.breakpoint_hits, "write")
-            written.append(writes_path)
-        if exec_addrs:
-            exec_path = Path(f"{output}-exec.txt")
-            _write_exec_log(exec_path, session.logs)
-            written.append(exec_path)
-    finally:
-        if session is not None:
-            session.close()
-        proc.terminate()
+    with tempfile.TemporaryFile(mode="w+b") as log_file:
+        proc: subprocess.Popen[bytes] | None = None
+        session: PpssppSession | None = None
         try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=5)
-        if temp_dir is not None:
-            temp_dir.cleanup()
+            proc = subprocess.Popen(
+                cmd,
+                cwd=binary.parent,
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+            )
+            session = _connect(port, proc, log_file, deadline)
+            # Wait until PPSSPP finishes booting and hits the initial debugger pause.
+            session.ensure_paused()
+            if not plan.real_time:
+                session.request("game.speed.set", fastForward=True)
+            # Load any requested state via WebSocket with wait=True so failures surface before frame 0.
+            if plan.state is not None:
+                session.load_state(plan.state)
+
+            # Collect every frame where an action needs to happen.
+            stops: set[int] = {plan.frames}
+            stops.update(changes.keys())
+            stops.update(shots_set)
+            stops.update(dumps_by_frame.keys())
+            stops.update(regs_set)
+            stops.update(pokes_by_frame.keys())
+            if save_target is not None:
+                stops.add(save_target[1])
+            if has_watches and plan.trace_from <= plan.frames:
+                stops.add(plan.trace_from)
+            stops = {f for f in stops if 0 <= f <= plan.frames}
+
+            watches_installed = False
+            current = 0
+            for target in sorted(stops):
+                if target > current:
+                    session.advance_frames(target - current)
+                    current = target
+                if target in pokes_by_frame:
+                    for poke in pokes_by_frame[target]:
+                        session.write_memory(poke.address, poke.data())
+                if target in changes:
+                    session.set_buttons(changes[target])
+                if has_watches and not watches_installed and target >= plan.trace_from:
+                    for seg_addr, seg_size, want_read, want_write in watch_segments:
+                        session.request(
+                            "memory.breakpoint.add",
+                            address=seg_addr,
+                            size=seg_size,
+                            enabled=False,
+                            log=True,
+                            read=want_read,
+                            write=want_write,
+                        )
+                    for addr in exec_addrs:
+                        session.request(
+                            "cpu.breakpoint.add",
+                            address=addr,
+                            enabled=False,
+                            log=True,
+                            logFormat="pc={pc} a0={a0} a1={a1} a2={a2} a3={a3} v0={v0} v1={v1} sp={sp} ra={ra}",
+                        )
+                    watches_installed = True
+                if target in shots_set:
+                    shot_path = Path(f"{output}-shot-{target}.png")
+                    session.screenshot(shot_path)
+                    written.append(shot_path)
+                if target in dumps_by_frame:
+                    for name, addr, size in dumps_by_frame[target]:
+                        dump_path = Path(f"{output}-{name}-{target}.bin")
+                        dump_path.write_bytes(session.read_memory(addr, size))
+                        written.append(dump_path)
+                if target in regs_set:
+                    reg_path = Path(f"{output}-regs-{target}.txt")
+                    lines = [f"{name:4s} = {val:08x}" for name, val in session.registers()]
+                    reg_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                    written.append(reg_path)
+                if save_target is not None and target == save_target[1]:
+                    save_target[0].parent.mkdir(parents=True, exist_ok=True)
+                    session.save_state(save_target[0])
+                    written.append(save_target[0])
+
+            # Reconcile server-side hit counts against delivered events so dropped tails are caught.
+            missed_mem = session.dropped_breakpoint_events
+            if watch_segments and watches_installed:
+                mem_list = session.request("memory.breakpoint.list")
+                server_mem_hits = sum(int(bp.get("hits", 0)) for bp in mem_list.get("breakpoints", []))
+                delivered_mem_hits = sum(
+                    1 for item in session.breakpoint_hits if item.get("hit", {}).get("kind") == "memory"
+                )
+                missed_mem = max(missed_mem, max(0, server_mem_hits - delivered_mem_hits))
+            missed_cpu = session.dropped_breakpoint_events
+            if exec_addrs and watches_installed:
+                cpu_list = session.request("cpu.breakpoint.list")
+                server_cpu_hits = sum(int(bp.get("hits", 0)) for bp in cpu_list.get("breakpoints", []))
+                delivered_cpu_hits = sum(
+                    1 for item in session.breakpoint_hits if item.get("hit", {}).get("kind") == "cpu"
+                )
+                missed_cpu = max(missed_cpu, max(0, server_cpu_hits - delivered_cpu_hits))
+
+            if read_ranges:
+                reads_path = Path(f"{output}-reads.txt")
+                _write_hits(reads_path, session.breakpoint_hits, "read", missed=missed_mem)
+                written.append(reads_path)
+            if write_ranges:
+                writes_path = Path(f"{output}-writes.txt")
+                _write_hits(writes_path, session.breakpoint_hits, "write", missed=missed_mem)
+                written.append(writes_path)
+            if exec_addrs:
+                exec_path = Path(f"{output}-exec.txt")
+                _write_exec_log(exec_path, session.logs, missed=missed_cpu)
+                written.append(exec_path)
+        finally:
+            if session is not None:
+                session.close()
+            if proc is not None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+            if temp_dir is not None:
+                temp_dir.cleanup()
 
     return written

@@ -15,6 +15,8 @@ fn codec_round_trips_ascii_sjis_cp932_extra_and_control_bytes() {
         &[0x91, 0xB1, 0x82, 0xAB, 0x82, 0xA9, 0x82, 0xE7, 0x87, 0x54, 0x99, 0x85, 0x99, 0x87, 0xFB, 0xFC],
         // Control byte 0x02 + newline + ASCII
         b"\x02Line 1\nLine 2",
+        // Literal byte-tag lookalikes and ordinary braces must round-trip losslessly
+        b"{B:41} and {B:7B} and {B:nothex} and {RUN} and {B:unclosed",
     ];
     let empty = HashMap::new();
     for &raw in samples {

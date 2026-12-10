@@ -296,6 +296,23 @@ pub fn native_sjis(ch: char) -> Option<u16> {
     SJIS_ENCODE.get(&ch).copied()
 }
 
+/// Whether `raw` starts with a literal `{B:...}` sequence that `encode` would otherwise parse as a
+/// byte-escape tag.
+fn starts_with_byte_tag(raw: &[u8]) -> bool {
+    if !raw.starts_with(b"{B:") {
+        return false;
+    }
+    for &b in &raw[3..] {
+        if b == b'}' {
+            return true;
+        }
+        if b == b'{' || b == b'\n' {
+            return false;
+        }
+    }
+    false
+}
+
 /// Decode raw game bytes (without the trailing NUL) into a lossless ventris script string.
 pub fn decode(raw: &[u8]) -> String {
     let mut out = String::with_capacity(raw.len());
@@ -310,7 +327,9 @@ pub fn decode(raw: &[u8]) -> String {
                 continue;
             }
         }
-        if b == b'\n' || (0x20..=0x7E).contains(&b) {
+        if b == b'{' && starts_with_byte_tag(&raw[i..]) {
+            out.push_str("{B:7B}");
+        } else if b == b'\n' || (0x20..=0x7E).contains(&b) {
             out.push(char::from(b));
         } else {
             out.push_str(&format!("{{B:{b:02X}}}"));
