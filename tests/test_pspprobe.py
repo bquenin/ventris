@@ -93,3 +93,13 @@ def test_run_rejects_missing_game_and_bad_timeout(tmp_path: Path) -> None:
         pspprobe.run(tmp_path / "missing.iso", tmp_path / "out", pspprobe.Plan(frames=10))
     with pytest.raises(ProbeError, match="timeout must be positive"):
         pspprobe.run(tmp_path / "missing.iso", tmp_path / "out", pspprobe.Plan(frames=10), timeout=0)
+
+
+def test_run_rejects_jit_cpu_with_vram_boundary_watch(tmp_path: Path) -> None:
+    game = tmp_path / "game.iso"
+    game.write_bytes(b"\x00" * 2048)
+    emu = tmp_path / "PPSSPPHeadless"
+    emu.write_bytes(b"")
+    plan = pspprobe.Plan(frames=10, reads=["04000000-041fffff"], cpu="jit-ir")
+    with pytest.raises(ProbeError, match="require --cpu interpreter"):
+        pspprobe.run(game, tmp_path / "out", plan, emulator=emu)
