@@ -395,7 +395,11 @@ Each game's limits are given by `ventris games`. What follows is what else a pac
   the line break at the end of a string that a question (はい or いいえ) follows. A string may be longer than
   the game's own. Each battle's strings are written as one piece, and the battles a pack changes share the
   room they had, 11,004 bytes if it changes every one; when that is not enough they go on into the room the
-  strings of `program` leave, and a build that finds no place says which battles need how many bytes.
+  strings of `program` leave, and a build that finds no place says which battles need how many bytes. A line
+  with a name, a number or a word in it is kept short of the window's edge, since a shorter one would bring
+  the next line up onto it: with no space to break at, it ends before its last kana or kanji, or is refused.
+  The game keeps 48 bytes for the message of a battle won, and writes the messages that follow it over the
+  rest: a message a pack changes is shown whole whatever its length, and one it leaves alone as it always was.
 - Latin letters, digits, spaces and punctuation are drawn **each at its own width**, by a renderer the build
   puts into the game: Unifont's ink and a pixel more, from 2 to 9 pixels, and 4 for a space, so a line holds
   about 35 letters. Each character a pack writes that the game's font lacks and `unifont` (or the fonts the

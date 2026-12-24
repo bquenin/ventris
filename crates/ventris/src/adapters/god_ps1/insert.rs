@@ -162,7 +162,7 @@ pub(super) struct Window {
     /// What is filled in is measured at the longest it can be, and a line that fills the window at
     /// that length needs no line break written, since the game starts the next line itself; but it
     /// does not where a shorter name is put in, and the two lines run into each other without so much
-    /// as a space.
+    /// as a space. A line that cannot be kept short, and another after it, is refused (`Laid::Uncertain`).
     short_of_full: bool,
 }
 
@@ -626,6 +626,9 @@ enum Laid {
     Overfull { page: usize, at: usize },
     /// Line `line`, counted from 1, is longer than the window.
     TooLong { line: usize },
+    /// Line `line` fills the window only where what the game fills in is at its longest: with
+    /// something shorter, the line after it would go on along it (see `Window::short_of_full`).
+    Uncertain { line: usize },
 }
 
 /// Where the game's pen is in the window, as it draws a string: in pixels from the line's start, and
@@ -688,6 +691,9 @@ fn lay(pieces: &[(Piece, Vec<u8>)], wrap: bool, writing: &Writing, window: &Wind
     let mut line = 1;
     // Whether what is written so far ends in a run, and whether a line break left out ended one.
     let (mut run, mut unended) = (false, false);
+    // Whether the game filled something in since the last line break or wait written as one, in a
+    // window where a line is not to count on it; and the line that did before a wait along it.
+    let (mut filled, mut uncertain) = (false, None);
     for (at, (piece, bytes)) in pieces.iter().enumerate() {
         let overfull = Laid::Overfull { page, at };
         let first = bytes.first().copied();
@@ -714,6 +720,7 @@ fn lay(pieces: &[(Piece, Vec<u8>)], wrap: bool, writing: &Writing, window: &Wind
             }
             Piece::Cells(count) => {
                 out.extend(bytes);
+                filled |= window.short_of_full;
                 (count * glyph, *count)
             }
             Piece::Say => {
@@ -729,9 +736,13 @@ fn lay(pieces: &[(Piece, Vec<u8>)], wrap: bool, writing: &Writing, window: &Wind
             Piece::Break => {
                 line += 1;
                 if pen.started {
+                    if filled {
+                        return Laid::Uncertain { line: line - 1 };
+                    }
                     pen.started = false;
                     unended = run;
                 } else {
+                    (filled, uncertain) = (false, None);
                     out.extend(bytes);
                     if pen.new_line() && wrap {
                         return overfull;
@@ -744,7 +755,12 @@ fn lay(pieces: &[(Piece, Vec<u8>)], wrap: bool, writing: &Writing, window: &Wind
                 out.extend(if pen.started { &[0x0F, 0x01][..] } else { bytes });
                 if !pen.started {
                     pen.new_line();
+                    uncertain = None;
+                } else if filled {
+                    // Only what comes after it, if anything does, would go on along the line.
+                    uncertain = Some(line - 1);
                 }
+                filled = false;
                 pen.started = false;
                 pen.waited();
                 page = at + 1;
@@ -753,6 +769,10 @@ fn lay(pieces: &[(Piece, Vec<u8>)], wrap: bool, writing: &Writing, window: &Wind
             Piece::Hold => {
                 out.extend(bytes);
                 pen.held = pen.started;
+                if pen.started && filled {
+                    // What comes after a wait along a full line is meant for the next.
+                    uncertain = Some(line);
+                }
                 pen.waited();
                 page = at + 1;
                 (0, 0)
@@ -761,6 +781,7 @@ fn lay(pieces: &[(Piece, Vec<u8>)], wrap: bool, writing: &Writing, window: &Wind
                 line += 1;
                 out.extend(bytes);
                 (pen.x, pen.cells, pen.started) = (0, 0, false);
+                (filled, uncertain) = (false, None);
                 pen.waited();
                 page = at + 1;
                 (0, 0)
@@ -772,6 +793,9 @@ fn lay(pieces: &[(Piece, Vec<u8>)], wrap: bool, writing: &Writing, window: &Wind
         };
         if cells == 0 {
             continue;
+        }
+        if let Some(line) = uncertain {
+            return Laid::Uncertain { line };
         }
         if (pen.started && !pen.held && !wrap) || pen.x + width > window.width {
             return Laid::TooLong { line };
@@ -803,6 +827,14 @@ fn fit(data: &[u8], writing: &Writing, wrap: bool, window: &Window) -> Result<Ve
                 return text_error(format!(
                     "its line {line} is wider than the window, {width} pixels, {spoken} in a spoken line: break it \
                      sooner, or build with wrapping on"
+                ));
+            }
+            Laid::Uncertain { line } => {
+                return text_error(format!(
+                    "its line {line} fills the window, {width} pixels, {spoken} in a spoken line, only when the name, \
+                     number or word the game puts in it is at its longest, and with a shorter one the next line would \
+                     go on along it: {}",
+                    if wrap { "shorten it, or put a space in it where it can be broken" } else { "break it sooner" }
                 ));
             }
             Laid::Overfull { page, at } => match (page..=at).rev().find(|index| pieces[*index].0 == Piece::Break) {
@@ -907,6 +939,13 @@ fn put_pairs(
 /// The tags after which the game goes on at the start of a new line, as a line break does.
 const NEW_LINE_TAGS: [&str; 2] = ["WAIT", "CLEAR"];
 
+/// Whether a line may end before a character with no space there: a kana or a kanji, but the marks that
+/// go with the one before them.
+fn breaks_before(char: char) -> bool {
+    matches!(char, 'ぁ'..='ゖ' | 'ァ'..='ヺ' | '㐀'..='䶿' | '一'..='鿿' | '豈'..='﫿')
+        && !"ぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮヵヶ".contains(char)
+}
+
 /// A changed string's text broken at spaces to the window's width. Line breaks and waits already in
 /// it are kept.
 fn wrap(text: &str, writing: &Writing, window: &Window) -> Result<String> {
@@ -919,7 +958,9 @@ fn wrap(text: &str, writing: &Writing, window: &Window) -> Result<String> {
 /// under its first character, past the 「 that `{SAY}` draws wherever it is; a `{WAIT}` starts a new
 /// line there too, and a `{CLEAR}` at the left edge. A name, a number or a word the game fills in is
 /// part of the word it is in. A word wider than a line is left as it is, for `fit` to refuse. With
-/// `short_of_full`, a line with something filled in is kept short of the width (see `Window`).
+/// `short_of_full`, a line with something filled in is kept short of the width and of the cells (see
+/// `Window`): where it has no space, it is broken before its last kana or kanji, between which a line
+/// may end anywhere.
 fn wrap_to(
     text: &str,
     width: usize,
@@ -957,8 +998,8 @@ fn wrap_to(
         }
         let (mut x, mut used) = start(speaking, indent);
         // Where the line's last space is in `out`, and whether a spoken line was open there, with its
-        // indent.
-        let mut space = None;
+        // indent; and the same for its last kana or kanji, but one that starts the line.
+        let (mut space, mut kana) = (None, None);
         // Whether the line has something the game fills in, and must be kept short of the width.
         let mut filled = false;
         for token in tokens(line) {
@@ -969,7 +1010,7 @@ fn wrap_to(
                         // The space falls off the end of the line: the next one starts here.
                         out.push('\n');
                         (x, used) = start(speaking, indent);
-                        (space, filled) = (None, false);
+                        (space, kana, filled) = (None, None, false);
                     } else {
                         space = Some((out.len(), speaking, indent));
                         out.push(' ');
@@ -980,7 +1021,7 @@ fn wrap_to(
                 Token::Tag { name, raw, .. } if NEW_LINE_TAGS.contains(&name) => {
                     out.push_str(raw);
                     (x, used) = if name == "CLEAR" { (0, 0) } else { start(speaking, indent) };
-                    (space, filled) = (None, false);
+                    (space, kana, filled) = (None, None, false);
                     continue;
                 }
                 _ => {}
@@ -994,15 +1035,33 @@ fn wrap_to(
             };
             let fills = |token: &Token| short_of_full && matches!(token, Token::Tag { .. }) && size(token).1 > 0;
             filled |= fills(&token);
-            if (x + step + usize::from(filled) > width || used + step_cells > line_cells)
-                && let Some((at, was_speaking, was_indent)) = space.take()
-            {
-                // What follows the space starts the next line, and is measured again from its start,
-                // where a `{SAY}` in it draws its 「 and sets the indent anew.
-                out.replace_range(at..at + 1, "\n");
+            let ends_before = |token: &Token| matches!(token, Token::Char(char) if breaks_before(*char));
+            if ends_before(&token) && (x, used) != start(speaking, indent) {
+                kana = Some((out.len(), speaking, indent));
+            }
+            loop {
+                let short = usize::from(filled);
+                if x + step + short <= width && used + step_cells + short <= line_cells {
+                    break;
+                }
+                // At the space, or, where only what is filled in asks for it, before the last kana.
+                let (at, was_speaking, was_indent) = match (space.take(), kana.take()) {
+                    (Some(place), _) => {
+                        out.replace_range(place.0..place.0 + 1, "\n");
+                        place
+                    }
+                    (None, Some(place)) if filled => {
+                        out.insert(place.0, '\n');
+                        place
+                    }
+                    _ => break,
+                };
+                // What follows starts the next line, and is measured again from its start, where a
+                // `{SAY}` in it draws its 「 and sets the indent anew.
                 (speaking, indent) = (was_speaking, was_indent);
                 (x, used) = start(speaking, indent);
                 filled = fills(&token);
+                let mut place = at + 1;
                 for moved in tokens(&out[at + 1..]) {
                     filled |= fills(&moved);
                     if let Token::Tag { name: "SAY" | "/SAY", .. } = moved {
@@ -1012,9 +1071,16 @@ fn wrap_to(
                             indent = (x, used);
                         }
                     } else {
+                        if ends_before(&moved) && (x, used) != start(speaking, indent) {
+                            kana = Some((place, speaking, indent));
+                        }
                         let (step, step_cells) = size(&moved);
                         (x, used) = (x + step, used + step_cells);
                     }
+                    place += moved.text().len();
+                }
+                if ends_before(&token) && (x, used) != start(speaking, indent) {
+                    kana = Some((place, speaking, indent));
                 }
             }
             out.push_str(&token.text());

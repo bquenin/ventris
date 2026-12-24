@@ -1185,6 +1185,53 @@ fn a_line_of_a_speech_with_a_name_never_counts_on_the_name_to_fill_it() {
     assert_eq!(super::wrap(&format!("{full} い"), &writing, &wide).unwrap(), format!("{full}\nい"));
 }
 
+#[test]
+fn a_line_with_a_name_and_no_space_is_split_or_refused() {
+    let (codes, none, renderer) = (codes(), HashMap::new(), renderer());
+    for renderer in [None, Some(&renderer)] {
+        let writing = Writing { codes: &codes, drawn: &none, renderer };
+        let wrapped = |text: &str| super::wrap(text, &writing, &BATTLE).unwrap();
+        let laid = |text: &str, wrapping: bool| {
+            let text = if wrapping { wrapped(text) } else { text.to_string() };
+            fit(&encode_text(&text, &writing)?, &writing, wrapping, &BATTLE)
+        };
+        let kana = |count: usize| "あ".repeat(count);
+        // A name of 6 cells and 12 kana fill the 18 cells: the line ends before the last kana, and both
+        // line breaks are written, so that no shorter name brings two lines together.
+        let line = |count: usize, rest: &str| format!("{{NAME:19}}{}{rest}", kana(count));
+        assert_eq!(wrapped(&line(12, "\nい{WAIT}")), line(11, "\nあ\nい{WAIT}"));
+        let written = laid(&line(12, "\nあ{WAIT}"), true).unwrap();
+        assert_eq!(written, [&[0x0C, 0x19][..], &[0xA2; 11], &[0x0D, 0xA2, 0x0D, 0xA2, 0x0B]].concat());
+        // A mark stays with the kana before it, and a line one cell shorter is left as it is.
+        assert_eq!(wrapped(&line(11, "。\nい{WAIT}")), line(10, "\nあ。\nい{WAIT}"));
+        assert_eq!(wrapped(&line(11, "\nい{WAIT}")), line(11, "\nい{WAIT}"));
+        // Broken at a space first, and what moved down split in its turn.
+        assert_eq!(wrapped(&format!("あ {}", line(12, "\nい"))), format!("あ\n{}", line(11, "\nあ\nい")));
+        // In a spoken line, whose lines start a cell in.
+        assert_eq!(
+            wrapped(&format!("{{SAY}}{}", line(11, "\nい{/SAY}"))),
+            format!("{{SAY}}{}", line(10, "\nあ\nい{/SAY}"))
+        );
+        // Where nothing may break it, or wrapping is off, it is refused if a line comes after it.
+        let refused = |text: &str, wrapping: bool| laid(text, wrapping).unwrap_err().to_string();
+        let marks = format!("{{NAME:19}}{}", "。".repeat(12));
+        for (text, wrapping) in [(format!("{marks}\nあ"), true), (format!("{marks}{{WAIT}}あ"), true)] {
+            let refused = refused(&text, wrapping);
+            assert!(refused.starts_with("its line 1 fills the window, 216 pixels") && refused.contains("shorten it"));
+        }
+        for text in [line(12, "\nあ{WAIT}"), line(12, "{WAIT}あ"), line(12, "{HOLD}あ")] {
+            assert!(refused(&text, false).ends_with("would go on along it: break it sooner"), "{text}");
+        }
+        // Nothing after it to go on along it, or the window cleared before what is.
+        for text in [line(12, "{WAIT}"), line(12, "{HOLD}"), line(12, "{WAIT}{CLEAR}あ")] {
+            assert!(laid(&text, false).is_ok(), "{text}");
+        }
+        // A line that fills the window with no name in it is as it was.
+        assert_eq!(wrapped(&format!("{}\nあ", kana(18))), format!("{}\nあ", kana(18)));
+        assert_eq!(laid(&format!("{}\nあ", kana(18)), true).unwrap(), vec![0xA2; 19]);
+    }
+}
+
 /// A pack of what the bosses say.
 fn battle_pack(strings: &[(u32, &str)]) -> Pack {
     let strings = strings.iter().map(|(number, text)| (*number, text.to_string())).collect();
@@ -1233,10 +1280,18 @@ fn build_puts_what_the_bosses_say_in() {
         // The strings of the program are the same ones: where one repeats, it may be another's bytes.
         let words = |disc: &Disc| (0..8).map(|word| pointed_at(disc, 0x1A40 + 4 * word)).collect::<Vec<_>>();
         assert_eq!(words(&copy), words(disc));
-        // The game shows the string for a win from the script, not from its copy in 48 bytes.
-        assert_eq!((program_word(disc, 0x8004_2BD0), program_word(&copy, 0x8004_2BD0)), (0x0C00_CCE2, 0));
-        // lui a1, $800E: the address the battle keeps of the script's string; then the same call.
-        assert_eq!((program_word(&copy, 0x8004_31C4), program_word(&copy, 0x8004_31E8)), (0x3C05_800E, 0x0C00_9A07));
+        // The game shows the string for a win from the script, and copies it no more, where the script's
+        // address in the table has no high bit: battle 200's, whose string changed, and no other's,
+        // battle 203's, which changed too, among them.
+        assert_eq!(program_word(disc, 0x8004_2BB0), 0x0010_2040);
+        assert_eq!(program_word(&copy, 0x8004_2BB0), 0x0441_0009);
+        // The game's own copy still, for the others: jal $80033388.
+        assert_eq!(program_word(&copy, 0x8004_2BC0), 0x0C00_CCE2);
+        // lui v1, $800E: the address the battle keeps of the script's string; then the same call.
+        assert_eq!((program_word(&copy, 0x8004_31C4), program_word(&copy, 0x8004_31E8)), (0x3C03_800E, 0x0C00_9A07));
+        let table = |index: u32| program_word(&copy, 0x800A_7848 + 4 * index) >> 28;
+        let unmarked: Vec<u32> = (0..battle::SCRIPT_COUNT as u32).filter(|index| table(*index) != 8).collect();
+        assert_eq!(unmarked, [0]);
     }
     // A pack that changes no such string leaves the game's own way.
     build(disc, &battle_pack(&[(622890, "ガキ{WAIT}")]), &out, &full_width()).unwrap();

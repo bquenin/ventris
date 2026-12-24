@@ -67,10 +67,12 @@
 //! string takes the byte after a `RUN` ($0A, see `vwf`) with it, which is always a character's, so it
 //! finds the end of a string with runs where the text ends (`skipped` checks each).
 //!
-//! The string shown when the party wins had 48 bytes, the first place of the list of the battle's last
-//! messages: a longer one, as the game's own of battle 217 is (132 bytes), is written over from there
-//! on by the messages after it. When a pack changes one, the build makes the game show it from the
-//! script itself, whatever its length, and leave its place in the list alone (`SHOW_WON`).
+//! The string shown when the party wins has 48 bytes, the first place of the list of the battle's last
+//! messages, and the messages after it, the experience and the rest, are written over what is longer.
+//! The game's own of battle 217 is 132 bytes, and is seen whole, as no message follows it. When a pack
+//! changes one, the build makes the game show it from the script itself, whatever its length, and leave
+//! its place in the list alone. It does so for the battles whose string the pack changes, and those
+//! alone: any other's is copied and shown as it always was (`SHOW_WON`).
 
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -273,7 +275,7 @@ pub fn scripts(file: &[u8], codes: &ByteCodes) -> Result<Vec<BattleScript>> {
     for entry in 0..SCRIPT_COUNT {
         let battle = FIRST_BATTLE + entry as u32;
         let start = number(file, SCRIPTS + 4 * entry)
-            .and_then(|address| address.checked_sub(PROGRAM_BASE))
+            .and_then(|address| (address & UNMARKED).checked_sub(PROGRAM_BASE & UNMARKED))
             .filter(|start| (*start as usize) < file.len());
         let Some(start) = start.map(|start| start as usize) else {
             return image_error(format!("the program has no script for battle {battle} where its table says"));
@@ -305,27 +307,47 @@ pub fn read_battles(file: &[u8], codes: &ByteCodes) -> Result<BattleText> {
 
 // --- putting the scripts back ------------------------------------------------
 
-/// Makes the game show the string for a battle won from the script, and not from the first place of
-/// the list of the battle's last messages, which holds 48 bytes: the routine that fills the list no
-/// longer copies it there, and the task that shows the list ($80043144) gives the window the string
-/// itself, whose address is at $800E2FC0, where there is one. The rest of the list is as it was.
+/// Makes the game show the string for a battle won from the script, for the battles whose string a
+/// pack changes, and leaves every other battle as it was.
+///
+/// The game copies the string into the first place of the list of the battle's last messages, which
+/// holds 48 bytes, and shows the list. Which battles are changed is told by the address of the script
+/// in the table: a changed one's is written with its high bit off (`UNMARKED`), where the console has
+/// the same memory again, and the game takes the address of everything in a script from the script's. So
+/// the string's address, at $800E2FC0, has its high bit set in a battle left as it is, and not in a
+/// changed one. The routine that fills the list ($80042B18) copies the string only where the bit is
+/// set, and the task that shows the list ($80043144) gives the window the string itself where the
+/// address is not zero and the bit is not set, and the first place of the list everywhere else.
 const SHOW_WON: &str = "
-        org $80042BD0           ; the copy into the list, whose delay slot sets a register no one reads
+        org $80042BB0           ; the copy into the list: v0 is the string's address, and not zero
+        bgez  v0, $80042BD8
+        addiu s0, s0, 1         ; the first place of the list is taken either way
+        lui   a0, %hi($800FDB28)
+        move  a1, v0
+        jal   $80033388
+        addiu a0, a0, %lo($800FDB28)
+        nop
+        nop
+        nop
         nop
         org $800431C4           ; the first message: the script's own, or the first of the list
-        lui   a1, %hi($800E2FC0)
-        lw    a1, %lo($800E2FC0)(a1)
+        lui   v1, %hi($800E2FC0)
+        lw    v1, %lo($800E2FC0)(v1)
         lui   a0, %hi($800E321C)
-        bnez  a1, .shown
         lw    a0, %lo($800E321C)(a0)
+        bgtz  v1, .shown
+        move  a1, v1
         lui   a1, %hi($800FDB28)
         addiu a1, a1, %lo($800FDB28)
 .shown:
         nop
-        nop
         jal   $8002681C
         nop
 ";
+
+/// What is left of an address once the bits that say which of the console's views of its memory it is
+/// in are taken off: $800A8128 and $000A8128 are the same byte.
+const UNMARKED: u32 = 0x1FFF_FFFF;
 
 /// The words of the game's code that `SHOW_WON` counts on, by address: the call that copies the
 /// string, and the call that gives the window its first message.
@@ -459,16 +481,23 @@ pub fn write_scripts(
         written.patches.push((script.bytes.start, vec![0; script.end - script.bytes.start]));
     }
     debug_assert!(!stretches.is_empty());
+    let won = |(at, when): &(usize, When)| *when == When::Won && changed.contains_key(&(*at as u32));
+    let mut any_won = false;
     for ((script, bytes), place) in moving.iter().zip(&places) {
         let place = place.expect("every script has a place");
         written.moved += usize::from(place != script.bytes.start);
         written.elsewhere += if (SCRIPTS..SCRIPTS_END).contains(&place) { 0 } else { bytes.len() };
         written.patches.push((place, bytes.clone()));
         let entry = SCRIPTS + 4 * (script.battle - FIRST_BATTLE) as usize;
-        written.patches.push((entry, (place as u32 + PROGRAM_BASE).to_le_bytes().to_vec()));
+        let mut address = place as u32 + PROGRAM_BASE;
+        if script.strings.iter().any(won) {
+            // The mark by which the game knows to show this battle's string from its script.
+            address &= UNMARKED;
+            any_won = true;
+        }
+        written.patches.push((entry, address.to_le_bytes().to_vec()));
     }
-    let won = |(at, when): &(usize, When)| *when == When::Won && changed.contains_key(&(*at as u32));
-    if moving.iter().any(|(script, _)| script.strings.iter().any(won)) {
+    if any_won {
         written.patches.extend(show_won(file)?);
     }
     Ok(Ok(written))

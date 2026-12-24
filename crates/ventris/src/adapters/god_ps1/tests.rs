@@ -231,7 +231,8 @@ fn a_changed_script_is_written_whole_where_it_fits_and_its_entry_follows() {
     let entry = |written: &battle::Written, index: usize| {
         let at = battle::SCRIPTS + 4 * index;
         let found = written.patches.iter().find(|(place, _)| *place == at)?;
-        Some((u32::from_le_bytes(found.1[..].try_into().unwrap()) - program::PROGRAM_BASE) as usize)
+        // A script whose string for a win is left as it is keeps the address the game has it at.
+        Some(u32::from_le_bytes(found.1[..].try_into().unwrap()).checked_sub(program::PROGRAM_BASE)? as usize)
     };
     let write = |changed: &[(u32, &str)], spare: Option<std::ops::Range<usize>>| {
         let changed = changed.iter().map(|(at, data)| (*at, hex(data))).collect();
