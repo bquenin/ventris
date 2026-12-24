@@ -1165,23 +1165,22 @@ fn a_boss_s_speech_is_fitted_to_the_battle_s_window() {
 }
 
 #[test]
-fn a_line_of_a_speech_with_a_name_never_counts_on_the_name_to_fill_it() {
+fn a_line_with_a_name_never_counts_on_the_name_to_fill_it() {
     let (codes, none, renderer) = (codes(), HashMap::new(), renderer());
     let writing = Writing { codes: &codes, drawn: &none, renderer: Some(&renderer) };
-    // A name of 6 cells, the most, and 12 kana fill the window: with a shorter name the game would not
-    // start the next line there, so the line is broken a word sooner, with a line break written.
-    let line = format!("{{NAME:19}}{} {}", "あ".repeat(5), "あ".repeat(7));
-    let space = writing.width(' ', Face::Small);
-    let written = |window: &Window| {
-        let wide = Window { width: 18 * vwf::SMALL + space, line_cells: 72, face: Face::Small, ..*window };
-        super::wrap(&format!("{line} い"), &writing, &wide).unwrap()
-    };
-    let (first, second) = line.split_once(' ').unwrap();
-    assert_eq!(written(&BATTLE), format!("{first}\n{second} い"));
-    assert_eq!(written(&DIALOGUE), format!("{line}\nい"));
+    // A name of 6 cells, the most, and 12 kana or, in the dialogue's window, 10 fill the window: with a
+    // shorter name the game would not start the next line there, so the line is broken a word sooner,
+    // with a line break written.
+    let space = |face| writing.width(' ', face);
+    for (window, count) in [(BATTLE, 7), (DIALOGUE, 5)] {
+        let (first, second) = (format!("{{NAME:19}}{}", "あ".repeat(5)), "あ".repeat(count));
+        let wide = Window { width: window.width + space(window.face), ..window };
+        let written = super::wrap(&format!("{first} {second} い"), &writing, &wide).unwrap();
+        assert_eq!(written, format!("{first}\n{second} い"));
+    }
     // Without a name, a line may fill the window.
     let full = format!("{} {}", "あ".repeat(11), "あ".repeat(7));
-    let wide = Window { width: 18 * vwf::SMALL + space, ..BATTLE };
+    let wide = Window { width: BATTLE.width + space(Face::Small), ..BATTLE };
     assert_eq!(super::wrap(&format!("{full} い"), &writing, &wide).unwrap(), format!("{full}\nい"));
 }
 

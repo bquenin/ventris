@@ -153,27 +153,26 @@ const LINE_CELLS: usize = COLUMNS * vwf::CELLS_PER_COLUMN;
 
 /// A window a string is fitted to: how wide it is, in pixels and in the cells a line of its grid has
 /// with the renderer, and the font it draws. Both have `ROWS` lines.
+///
+/// When wrapping, a line with something the game fills in is kept short of the window's width. What is
+/// filled in is measured at the longest it can be, and a line that fills the window at that length
+/// needs no line break written, since the game starts the next line itself; but it does not where a
+/// shorter name is put in, and the two lines run into each other without so much as a space, past the
+/// window's edge at times. A line that cannot be kept short, and another after it, is refused
+/// (`Laid::Uncertain`).
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Window {
     width: usize,
     line_cells: usize,
     face: Face,
-    /// When wrapping, a line with something the game fills in is kept short of the window's width.
-    /// What is filled in is measured at the longest it can be, and a line that fills the window at
-    /// that length needs no line break written, since the game starts the next line itself; but it
-    /// does not where a shorter name is put in, and the two lines run into each other without so much
-    /// as a space. A line that cannot be kept short, and another after it, is refused (`Laid::Uncertain`).
-    short_of_full: bool,
 }
 
 /// The dialogue's window, and the battle's, which shows what the bosses say.
-pub(super) const DIALOGUE: Window =
-    Window { width: WINDOW_WIDTH, line_cells: LINE_CELLS, face: Face::Large, short_of_full: false };
+pub(super) const DIALOGUE: Window = Window { width: WINDOW_WIDTH, line_cells: LINE_CELLS, face: Face::Large };
 pub(super) const BATTLE: Window = Window {
     width: battle::COLUMNS * vwf::SMALL,
     line_cells: battle::COLUMNS * vwf::CELLS_PER_COLUMN,
     face: Face::Small,
-    short_of_full: true,
 };
 
 /// The cells counted, when fitting a line, for what the game fills in: a name, a number, a word from
@@ -627,7 +626,7 @@ enum Laid {
     /// Line `line`, counted from 1, is longer than the window.
     TooLong { line: usize },
     /// Line `line` fills the window only where what the game fills in is at its longest: with
-    /// something shorter, the line after it would go on along it (see `Window::short_of_full`).
+    /// something shorter, the line after it would go on along it (see `Window`).
     Uncertain { line: usize },
 }
 
@@ -691,8 +690,8 @@ fn lay(pieces: &[(Piece, Vec<u8>)], wrap: bool, writing: &Writing, window: &Wind
     let mut line = 1;
     // Whether what is written so far ends in a run, and whether a line break left out ended one.
     let (mut run, mut unended) = (false, false);
-    // Whether the game filled something in since the last line break or wait written as one, in a
-    // window where a line is not to count on it; and the line that did before a wait along it.
+    // Whether the game filled something in since the last line break or wait written as one, which a
+    // line is not to count on; and the line that did before a wait along it.
     let (mut filled, mut uncertain) = (false, None);
     for (at, (piece, bytes)) in pieces.iter().enumerate() {
         let overfull = Laid::Overfull { page, at };
@@ -720,7 +719,7 @@ fn lay(pieces: &[(Piece, Vec<u8>)], wrap: bool, writing: &Writing, window: &Wind
             }
             Piece::Cells(count) => {
                 out.extend(bytes);
-                filled |= window.short_of_full;
+                filled = true;
                 (count * glyph, *count)
             }
             Piece::Say => {
@@ -949,7 +948,7 @@ fn breaks_before(char: char) -> bool {
 /// A changed string's text broken at spaces to the window's width. Line breaks and waits already in
 /// it are kept.
 fn wrap(text: &str, writing: &Writing, window: &Window) -> Result<String> {
-    wrap_to(text, window.width, window.line_cells, writing, window.face, window.short_of_full)
+    wrap_to(text, window.width, window.line_cells, writing, window.face, true)
 }
 
 /// The same, to lines `width` pixels wide and `line_cells` cells long in `font`, each character

@@ -387,7 +387,9 @@ Each game's limits are given by `ventris games`. What follows is what else a pac
   follow start under its first character, 14 pixels in, so a spoken line has 210. Changed lines are broken at
   spaces to fit, and a `{WAIT}` is put in where the window would fill; the window then scrolls one line at a
   time, so the end of the last page stays in view above the new one. A name the game fills in is counted as
-  6 cells of 14 pixels, a number as 6 and a word as 8. A word wider than a line is refused.
+  6 cells of 14 pixels, a number as 6 and a word as 8, and a line with one in it is kept short of the window's
+  edge, since a shorter one would bring the next line up onto it: with no space to break at, it ends before
+  its last kana or kanji, or is refused. A word wider than a line is refused.
 - What the bosses say is shown in the battle's window, whose font is smaller: 4 lines of 216 pixels, 204 in a
   spoken line, with a kana or kanji 12 pixels wide and a name counted as 6 cells of 12. The letters are the
   same, so a line holds about 34. Lines are broken and `{WAIT}`s put in as in the dialogue. The window closes
@@ -395,9 +397,7 @@ Each game's limits are given by `ventris games`. What follows is what else a pac
   the line break at the end of a string that a question (はい or いいえ) follows. A string may be longer than
   the game's own. Each battle's strings are written as one piece, and the battles a pack changes share the
   room they had, 11,004 bytes if it changes every one; when that is not enough they go on into the room the
-  strings of `program` leave, and a build that finds no place says which battles need how many bytes. A line
-  with a name, a number or a word in it is kept short of the window's edge, since a shorter one would bring
-  the next line up onto it: with no space to break at, it ends before its last kana or kanji, or is refused.
+  strings of `program` leave, and a build that finds no place says which battles need how many bytes.
   The game keeps 48 bytes for the message of a battle won, and writes the messages that follow it over the
   rest: a message a pack changes is shown whole whatever its length, and one it leaves alone as it always was.
 - Latin letters, digits, spaces and punctuation are drawn **each at its own width**, by a renderer the build
