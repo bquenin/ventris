@@ -1,5 +1,6 @@
-//! Putting a changed script back into the game: the dialogue of the areas, and the program's own
-//! text and the menus' labels, whose room and placing are described in `program`.
+//! Putting a changed script back into the game: the dialogue of the areas, the program's own text and
+//! the menus' labels, whose room and placing are described in `program`, and what the bosses say in
+//! battle, whose are in `battle`.
 //!
 //! A new text block. An area's strings are all in its text block, and the game finds a string by
 //! its number in the block's table of offsets. So an area with a changed string gets a new text
@@ -73,8 +74,11 @@
 //! fill the window. With wrapping off a line wider than the window is refused. Strings the pack does
 //! not change keep the game's bytes, and are not fitted again.
 //!
-//! Characters at their own widths (see `vwf`). In the changed strings of the dialogue and of the
-//! program's text (but the party's names, which the menus draw too, from records of their own), the
+//! What the bosses say is fitted the same way to the battle's window (`BATTLE`), which the same
+//! routines fill: 18 cells wide, 216 pixels, a glyph of its small font being 12, and as many lines.
+//!
+//! Characters at their own widths (see `vwf`). In the changed strings of the dialogue, of the
+//! bosses' speeches and of the program's text (but the party's names, which the menus draw too, from records of their own), the
 //! characters the game's font lacks and the pack's font draws 8 pixels wide (letters, digits, a space,
 //! punctuation, accented letters) are drawn each at its own width by a renderer the build puts into
 //! the game, a cell of the font each, from Unifont unless the build is given another font. They are
@@ -114,7 +118,7 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
-use super::battle::{BATTLE_SECTION, BattleText, battle_text};
+use super::battle::{self, BATTLE_SECTION, BattleText, battle_text};
 use super::heap::{self, Footprint, SPARE, Shortfall};
 use super::program::{self as program_text, Lines, MENU_SECTION, PROGRAM_SECTION, ProgramText};
 use super::vwf::{self, Pairs, Renderer};
@@ -146,6 +150,32 @@ pub const ROWS: usize = 4;
 /// with the renderer (see `vwf`); without it, a line is full at 16 glyphs, before that many.
 pub const WINDOW_WIDTH: usize = COLUMNS * vwf::LARGE;
 const LINE_CELLS: usize = COLUMNS * vwf::CELLS_PER_COLUMN;
+
+/// A window a string is fitted to: how wide it is, in pixels and in the cells a line of its grid has
+/// with the renderer, and the font it draws. Both have `ROWS` lines.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Window {
+    width: usize,
+    line_cells: usize,
+    face: Face,
+    /// When wrapping, a line with something the game fills in is kept short of the window's width.
+    /// What is filled in is measured at the longest it can be, and a line that fills the window at
+    /// that length needs no line break written, since the game starts the next line itself; but it
+    /// does not where a shorter name is put in, and the two lines run into each other without so much
+    /// as a space.
+    short_of_full: bool,
+}
+
+/// The dialogue's window, and the battle's, which shows what the bosses say.
+pub(super) const DIALOGUE: Window =
+    Window { width: WINDOW_WIDTH, line_cells: LINE_CELLS, face: Face::Large, short_of_full: false };
+pub(super) const BATTLE: Window = Window {
+    width: battle::COLUMNS * vwf::SMALL,
+    line_cells: battle::COLUMNS * vwf::CELLS_PER_COLUMN,
+    face: Face::Small,
+    short_of_full: true,
+};
+
 /// The cells counted, when fitting a line, for what the game fills in: a name, a number, a word from
 /// its list. The longest name the game lets the player give was not measured; those it gives are at
 /// most 5 characters long.
@@ -610,6 +640,8 @@ struct Pen {
     rows: usize,
     /// The last character filled its line, and the game started the next.
     started: bool,
+    /// The player was asked to read on there: what follows is meant for the new line.
+    held: bool,
 }
 
 impl Pen {
@@ -624,11 +656,11 @@ impl Pen {
     /// A character `width` pixels wide taking `cells` cells, which starts a new line when it fills
     /// one, as the game's writers do: when the pen reaches the window's width, or the line's cells
     /// run out. It returns what `new_line` does.
-    fn character(&mut self, width: usize, cells: usize) -> bool {
-        self.started = false;
+    fn character(&mut self, width: usize, cells: usize, window: &Window) -> bool {
+        (self.started, self.held) = (false, false);
         self.x += width;
         self.cells += cells;
-        if self.x < WINDOW_WIDTH && self.cells < LINE_CELLS {
+        if self.x < window.width && self.cells < window.line_cells {
             return false;
         }
         self.started = true;
@@ -648,7 +680,8 @@ impl Pen {
 /// A line break left out also no longer ends a run of the renderer's characters (see `encode_text`):
 /// the run goes on into the next line where another starts there, and is ended by `vwf::RUN` where a
 /// character of the game's font follows.
-fn lay(pieces: &[(Piece, Vec<u8>)], wrap: bool, writing: &Writing) -> Laid {
+fn lay(pieces: &[(Piece, Vec<u8>)], wrap: bool, writing: &Writing, window: &Window) -> Laid {
+    let glyph = window.face.cell();
     let mut out = Vec::new();
     let mut pen = Pen { rows: 1, ..Pen::default() };
     let mut page = 0;
@@ -677,17 +710,17 @@ fn lay(pieces: &[(Piece, Vec<u8>)], wrap: bool, writing: &Writing) -> Laid {
         let (width, cells) = match piece {
             Piece::Glyph(code) | Piece::Run(code) => {
                 out.extend(bytes);
-                (writing.code_width(*code, Face::Large), 1)
+                (writing.code_width(*code, window.face), 1)
             }
             Piece::Cells(count) => {
                 out.extend(bytes);
-                (count * vwf::LARGE, *count)
+                (count * glyph, *count)
             }
             Piece::Say => {
                 out.extend(bytes);
                 if pen.indent == (0, 0) {
-                    pen.indent = (pen.x + vwf::LARGE, pen.cells + 1);
-                    (vwf::LARGE, 1)
+                    pen.indent = (pen.x + glyph, pen.cells + 1);
+                    (glyph, 1)
                 } else {
                     pen.indent = (0, 0);
                     (0, 0)
@@ -719,6 +752,7 @@ fn lay(pieces: &[(Piece, Vec<u8>)], wrap: bool, writing: &Writing) -> Laid {
             }
             Piece::Hold => {
                 out.extend(bytes);
+                pen.held = pen.started;
                 pen.waited();
                 page = at + 1;
                 (0, 0)
@@ -739,10 +773,10 @@ fn lay(pieces: &[(Piece, Vec<u8>)], wrap: bool, writing: &Writing) -> Laid {
         if cells == 0 {
             continue;
         }
-        if (pen.started && !wrap) || pen.x + width > WINDOW_WIDTH {
+        if (pen.started && !pen.held && !wrap) || pen.x + width > window.width {
             return Laid::TooLong { line };
         }
-        if pen.character(width, cells) && wrap {
+        if pen.character(width, cells, window) && wrap {
             return overfull;
         }
     }
@@ -752,24 +786,23 @@ fn lay(pieces: &[(Piece, Vec<u8>)], wrap: bool, writing: &Writing) -> Laid {
 /// A changed string's bytes as they are to be written, fitted to the window (see the module's
 /// comment): with `wrap`, waits are put in where the window would scroll unread; without it, a line
 /// longer than the window is refused.
-fn fit(data: &[u8], writing: &Writing, wrap: bool) -> Result<Vec<u8>> {
+fn fit(data: &[u8], writing: &Writing, wrap: bool, window: &Window) -> Result<Vec<u8>> {
+    let (width, spoken) = (window.width, window.width - window.face.cell());
     let mut pieces = pieces(data, writing);
     // Each round moves a page's end to an earlier piece or puts one in, so this many is never reached.
     for _ in 0..=2 * pieces.len() + 1 {
-        match lay(&pieces, wrap, writing) {
+        match lay(&pieces, wrap, writing, window) {
             Laid::Fits(out) => return Ok(out),
             Laid::TooLong { line } if wrap => {
                 return text_error(format!(
-                    "broken at spaces, its line {line} is still wider than the window, {WINDOW_WIDTH} pixels, {} in \
-                     a spoken line: shorten its longest word",
-                    WINDOW_WIDTH - vwf::LARGE
+                    "broken at spaces, its line {line} is still wider than the window, {width} pixels, {spoken} in \
+                     a spoken line: shorten its longest word"
                 ));
             }
             Laid::TooLong { line } => {
                 return text_error(format!(
-                    "its line {line} is wider than the window, {WINDOW_WIDTH} pixels, {} in a spoken line: break it \
-                     sooner, or build with wrapping on",
-                    WINDOW_WIDTH - vwf::LARGE
+                    "its line {line} is wider than the window, {width} pixels, {spoken} in a spoken line: break it \
+                     sooner, or build with wrapping on"
                 ));
             }
             Laid::Overfull { page, at } => match (page..=at).rev().find(|index| pieces[*index].0 == Piece::Break) {
@@ -838,8 +871,9 @@ fn paired(data: &[u8], writing: &Writing, pairs: &Pairs) -> Vec<u8> {
     out
 }
 
-/// The pairs that save the most in the runs of the areas' strings that changed, `replaced`, and of
-/// the program's, `changed`, put into them (see `vwf::Pairs` and `paired`).
+/// The pairs that save the most in the runs of the areas' strings that changed, `replaced`, of the
+/// program's, `changed`, and of the battles', `speeches`, put into them (see `vwf::Pairs` and
+/// `paired`).
 ///
 /// A program string that the program also reads from a place inside (see
 /// `program_text::Room::inside`, `rooms` giving each string's) is left a byte a character, and its
@@ -848,6 +882,7 @@ fn paired(data: &[u8], writing: &Writing, pairs: &Pairs) -> Vec<u8> {
 fn put_pairs(
     replaced: &mut BTreeMap<&str, BTreeMap<u32, Vec<u8>>>,
     changed: &mut BTreeMap<u32, Vec<u8>>,
+    speeches: &mut BTreeMap<u32, Vec<u8>>,
     rooms: &BTreeMap<u32, program_text::Room>,
     writing: &Writing,
     renderer: &Renderer,
@@ -855,10 +890,11 @@ fn put_pairs(
     let read_inside = |offset: &u32| rooms.get(offset).is_some_and(|room| room.inside.is_some());
     let pairable: Vec<u32> = changed.keys().filter(|offset| !read_inside(offset)).copied().collect();
     let strings = replaced.values().flat_map(BTreeMap::values).chain(pairable.iter().map(|offset| &changed[offset]));
+    let strings = strings.chain(speeches.values());
     let runs: Vec<Vec<u8>> =
         strings.flat_map(|data| run_stretches(data, writing).into_iter().map(|run| data[run].to_vec())).collect();
     let pairs = Pairs::choose(renderer, &runs);
-    for data in replaced.values_mut().flat_map(BTreeMap::values_mut) {
+    for data in replaced.values_mut().flat_map(BTreeMap::values_mut).chain(speeches.values_mut()) {
         *data = paired(data, writing, &pairs);
     }
     for offset in &pairable {
@@ -873,8 +909,8 @@ const NEW_LINE_TAGS: [&str; 2] = ["WAIT", "CLEAR"];
 
 /// A changed string's text broken at spaces to the window's width. Line breaks and waits already in
 /// it are kept.
-fn wrap(text: &str, writing: &Writing) -> Result<String> {
-    wrap_to(text, WINDOW_WIDTH, LINE_CELLS, writing, Face::Large)
+fn wrap(text: &str, writing: &Writing, window: &Window) -> Result<String> {
+    wrap_to(text, window.width, window.line_cells, writing, window.face, window.short_of_full)
 }
 
 /// The same, to lines `width` pixels wide and `line_cells` cells long in `font`, each character
@@ -882,8 +918,16 @@ fn wrap(text: &str, writing: &Writing) -> Result<String> {
 /// glyph's. A line starts where the game starts it: at the window's left edge, or, in a spoken line,
 /// under its first character, past the 「 that `{SAY}` draws wherever it is; a `{WAIT}` starts a new
 /// line there too, and a `{CLEAR}` at the left edge. A name, a number or a word the game fills in is
-/// part of the word it is in. A word wider than a line is left as it is, for `fit` to refuse.
-fn wrap_to(text: &str, width: usize, line_cells: usize, writing: &Writing, font: Face) -> Result<String> {
+/// part of the word it is in. A word wider than a line is left as it is, for `fit` to refuse. With
+/// `short_of_full`, a line with something filled in is kept short of the width (see `Window`).
+fn wrap_to(
+    text: &str,
+    width: usize,
+    line_cells: usize,
+    writing: &Writing,
+    font: Face,
+    short_of_full: bool,
+) -> Result<String> {
     let cells = |name: &str, value: Option<&str>| match name {
         "NAME" => NAME_CELLS,
         "NUM" => NUMBER_CELLS,
@@ -915,6 +959,8 @@ fn wrap_to(text: &str, width: usize, line_cells: usize, writing: &Writing, font:
         // Where the line's last space is in `out`, and whether a spoken line was open there, with its
         // indent.
         let mut space = None;
+        // Whether the line has something the game fills in, and must be kept short of the width.
+        let mut filled = false;
         for token in tokens(line) {
             match token {
                 Token::Char(' ') => {
@@ -923,7 +969,7 @@ fn wrap_to(text: &str, width: usize, line_cells: usize, writing: &Writing, font:
                         // The space falls off the end of the line: the next one starts here.
                         out.push('\n');
                         (x, used) = start(speaking, indent);
-                        space = None;
+                        (space, filled) = (None, false);
                     } else {
                         space = Some((out.len(), speaking, indent));
                         out.push(' ');
@@ -934,7 +980,7 @@ fn wrap_to(text: &str, width: usize, line_cells: usize, writing: &Writing, font:
                 Token::Tag { name, raw, .. } if NEW_LINE_TAGS.contains(&name) => {
                     out.push_str(raw);
                     (x, used) = if name == "CLEAR" { (0, 0) } else { start(speaking, indent) };
-                    space = None;
+                    (space, filled) = (None, false);
                     continue;
                 }
                 _ => {}
@@ -946,7 +992,9 @@ fn wrap_to(text: &str, width: usize, line_cells: usize, writing: &Writing, font:
                 true => (font.cell(), 1),
                 false => size(&token),
             };
-            if (x + step > width || used + step_cells > line_cells)
+            let fills = |token: &Token| short_of_full && matches!(token, Token::Tag { .. }) && size(token).1 > 0;
+            filled |= fills(&token);
+            if (x + step + usize::from(filled) > width || used + step_cells > line_cells)
                 && let Some((at, was_speaking, was_indent)) = space.take()
             {
                 // What follows the space starts the next line, and is measured again from its start,
@@ -954,7 +1002,9 @@ fn wrap_to(text: &str, width: usize, line_cells: usize, writing: &Writing, font:
                 out.replace_range(at..at + 1, "\n");
                 (speaking, indent) = (was_speaking, was_indent);
                 (x, used) = start(speaking, indent);
+                filled = fills(&token);
                 for moved in tokens(&out[at + 1..]) {
+                    filled |= fills(&moved);
                     if let Token::Tag { name: "SAY" | "/SAY", .. } = moved {
                         speaking = !speaking;
                         if speaking {
@@ -1153,6 +1203,8 @@ struct Kept<'a> {
     /// The areas' strings a pack changes, by section and number, and the program's, by offset.
     dialogue: BTreeSet<(&'a str, u32)>,
     program_strings: BTreeSet<u32>,
+    /// And the battles', by offset.
+    battle_strings: BTreeSet<u32>,
 }
 
 /// The cells of the font a character drawn at its own width may take: those of the kanji that no string
@@ -1189,8 +1241,9 @@ fn free_cells(file: &[u8], kept: &Kept, texts: &[&str], codes: &ByteCodes) -> Ve
         }
         codes_drawn(&file[at.min(stretch.end)..stretch.end], codes, &mut kept_codes);
     }
-    for line in kept.battle.values() {
-        codes_drawn(&line.data, codes, &mut kept_codes);
+    for (offset, line) in kept.battle {
+        let found = if kept.battle_strings.contains(offset) { &mut freed } else { &mut kept_codes };
+        codes_drawn(&line.data, codes, found);
     }
     for text in texts {
         for token in tokens(text) {
@@ -1260,6 +1313,12 @@ struct Done {
     /// The bytes the program's strings that moved take of the room they share, and that room.
     program_room: (usize, usize),
     labels: usize,
+    /// The strings of the battles' scripts that changed, and what writing the scripts back gave.
+    speeches: usize,
+    battles: battle::Written,
+    /// How many of the program's strings the pack leaves as they are were written once for several, to
+    /// make room for those scripts.
+    repeated: usize,
 }
 
 impl Done {
@@ -1281,6 +1340,23 @@ impl Done {
         }
         if self.labels > 0 {
             lines.push(format!("menu:      {} labels changed, each in its slot", self.labels));
+        }
+        if self.speeches > 0 {
+            let battle::Written { scripts, moved, used, room, elsewhere, .. } = self.battles;
+            let of = if scripts == 1 { "battle" } else { "battles" };
+            let elsewhere = match elsewhere {
+                0 => String::new(),
+                bytes => format!(", {bytes} of them in room the program's strings leave"),
+            };
+            let once = match self.repeated {
+                0 => String::new(),
+                repeated => format!(" ({repeated} of the game's own that repeat are written once)"),
+            };
+            lines.push(format!(
+                "battle:    {} strings changed in the scripts of {scripts} {of}, {moved} of them moved, taking {used} \
+                 bytes, where the game's own had {room}{elsewhere}{once}",
+                self.speeches
+            ));
         }
         if !self.moved.is_empty() {
             let (which, its, is) =
@@ -1381,7 +1457,7 @@ fn program_string(text: &str, offset: u32, own: &[u8], writing: &Writing, wrap: 
     // Measured in the small font's pixels, which the part may be drawn in: a line that fits there
     // fits in the dialogue's font too, whose glyphs of the game's are wider and the others as wide.
     let pixels = width * vwf::SMALL;
-    let text = if wrap { wrap_to(text, pixels, usize::MAX, writing, Face::Small)? } else { text.to_string() };
+    let text = if wrap { wrap_to(text, pixels, usize::MAX, writing, Face::Small, false)? } else { text.to_string() };
     let data = encode_text(&text, writing)?;
     let lines = line_widths(&data, writing, Face::Small);
     if let Some((line, wide)) = lines.iter().enumerate().find(|(_, wide)| **wide > pixels) {
@@ -1437,7 +1513,7 @@ fn program_string(text: &str, offset: u32, own: &[u8], writing: &Writing, wrap: 
 }
 
 /// Write to `output` the game with the pack's strings in it: the areas' dialogue, the program's
-/// own text and the menus' labels. A pack that changes what the bosses say in battle is refused.
+/// own text, the menus' labels, and what the bosses say in battle.
 pub fn build(disc: &Disc, pack: &Pack, output: &Path, options: &BuildOptions) -> Result<Built> {
     let program = program(disc)?;
     let codes = &program.codes;
@@ -1461,25 +1537,13 @@ pub fn build(disc: &Disc, pack: &Pack, output: &Path, options: &BuildOptions) ->
     let (dialogue, others): (Vec<_>, Vec<_>) =
         changes.into_iter().partition(|(section, ..)| by_section.contains_key(section));
     let (speeches, others): (Vec<_>, Vec<_>) = others.into_iter().partition(|(section, ..)| section == BATTLE_SECTION);
-    if !speeches.is_empty() {
-        let names: Vec<String> =
-            speeches.iter().take(5).map(|(section, number, _)| string_name(section, *number)).collect();
-        let more = match speeches.len() - names.len() {
-            0 => String::new(),
-            more => format!(" and {more} more"),
-        };
-        return text_error(format!(
-            "the pack changes what the bosses say in battle ({}{more}), which cannot be changed yet: the dialogue \
-             of the areas, the program's own text and the menus' labels can",
-            names.join(", ")
-        ));
-    }
     let (program_changes, labels): (Vec<_>, Vec<_>) =
         others.into_iter().partition(|(section, ..)| section == PROGRAM_SECTION);
     let mut done = Done {
         strings: dialogue.len(),
         program_strings: program_changes.len(),
         labels: labels.len(),
+        speeches: speeches.len(),
         ..Done::default()
     };
     let mut patches: Vec<(&str, u64, Vec<u8>)> = Vec::new();
@@ -1493,10 +1557,11 @@ pub fn build(disc: &Disc, pack: &Pack, output: &Path, options: &BuildOptions) ->
         &options.fonts[..]
     };
     let none = HashMap::new();
-    let all_texts: Vec<&str> = dialogue.iter().chain(&program_changes).map(|(_, _, text)| text.as_str()).collect();
-    let write_dialogue = |text: &str, writing: &Writing| {
-        let text = if options.wrap { wrap(text, writing)? } else { text.to_string() };
-        fit(&encode_text(&text, writing)?, writing, options.wrap)
+    let all_texts: Vec<&str> =
+        dialogue.iter().chain(&program_changes).chain(&speeches).map(|(_, _, text)| text.as_str()).collect();
+    let write_in = |window: &Window, text: &str, writing: &Writing| {
+        let text = if options.wrap { wrap(text, writing, window)? } else { text.to_string() };
+        fit(&encode_text(&text, writing)?, writing, options.wrap, window)
     };
     let write_program = |text: &str, number: u32, writing: &Writing| match own_text[PROGRAM_SECTION].get(&number) {
         Some(own) => program_string(text, number, own, writing, options.wrap),
@@ -1504,14 +1569,14 @@ pub fn build(disc: &Disc, pack: &Pack, output: &Path, options: &BuildOptions) ->
     };
 
     // The characters drawn at their own widths (see `vwf`): those the game's font lacks and the
-    // pack's font draws narrow, in the dialogue and the program's text but the party's names, each in
+    // pack's font draws narrow, in every changed string but the menus' and the party's names, each in
     // a cell of a kanji no string left as it is uses.
     let used = plain_characters(&all_texts.concat());
     let lacking: Vec<char> = used.iter().copied().filter(|char| pack_code(*char, codes, &none).is_none()).collect();
     let mut renderer = Renderer::default();
     if !options.switches.contains(FULL_WIDTH) {
         let drawn_narrow = dialogue.iter().chain(program_changes.iter().filter(|(_, number, _)| !is_name(*number)));
-        let drawn_narrow: String = drawn_narrow.map(|(_, _, text)| text.as_str()).collect();
+        let drawn_narrow: String = drawn_narrow.chain(&speeches).map(|(_, _, text)| text.as_str()).collect();
         let mut narrow: Vec<char> = plain_characters(&drawn_narrow)
             .into_iter()
             .filter(|char| !matches!(char, '{' | '}') && code_of(*char, codes).is_none())
@@ -1530,6 +1595,7 @@ pub fn build(disc: &Disc, pack: &Pack, output: &Path, options: &BuildOptions) ->
                 battle: &battle_lines,
                 dialogue: dialogue.iter().map(|(section, number, _)| (section.as_str(), *number)).collect(),
                 program_strings: program_changes.iter().map(|(_, number, _)| *number).collect(),
+                battle_strings: speeches.iter().map(|(_, number, _)| *number).collect(),
             };
             let free = free_cells(&file, &kept, &all_texts, codes);
             renderer = Renderer::new(&glyphs, &free)?;
@@ -1565,9 +1631,21 @@ pub fn build(disc: &Disc, pack: &Pack, output: &Path, options: &BuildOptions) ->
     let mut refusals = Vec::new();
     let mut replaced: BTreeMap<&str, BTreeMap<u32, Vec<u8>>> = BTreeMap::new();
     for (section, number, text) in &dialogue {
-        match write_dialogue(text, &writing) {
+        match write_in(&DIALOGUE, text, &writing) {
             Ok(data) => {
                 replaced.entry(section.as_str()).or_default().insert(*number, data);
+            }
+            Err(Error::Text(problem)) => refusals.push(format!("string {}: {problem}", string_name(section, *number))),
+            Err(other) => return Err(other),
+        }
+    }
+
+    // What the bosses say, each string fitted to the battle's window.
+    let mut said = BTreeMap::new();
+    for (section, number, text) in &speeches {
+        match write_in(&BATTLE, text, &writing) {
+            Ok(data) => {
+                said.insert(*number, data);
             }
             Err(Error::Text(problem)) => refusals.push(format!("string {}: {problem}", string_name(section, *number))),
             Err(other) => return Err(other),
@@ -1627,7 +1705,7 @@ pub fn build(disc: &Disc, pack: &Pack, output: &Path, options: &BuildOptions) ->
     }
 
     // Where the program's strings are, which the pairs below must know.
-    let rooms = if changed.is_empty() {
+    let rooms = if changed.is_empty() && said.is_empty() {
         BTreeMap::new()
     } else {
         let file = program_text::program_file(disc)?;
@@ -1638,24 +1716,54 @@ pub fn build(disc: &Disc, pack: &Pack, output: &Path, options: &BuildOptions) ->
     // Two characters a byte, in the runs of every string laid out above, now that each has been
     // measured a byte a character.
     if !renderer.is_empty() {
-        let pairs = put_pairs(&mut replaced, &mut changed, &rooms, &writing, &renderer);
+        let pairs = put_pairs(&mut replaced, &mut changed, &mut said, &rooms, &writing, &renderer);
         let file = program_text::program_file(disc)?;
         patches.extend(renderer.install(&file, &pairs)?.into_iter().map(|(at, data)| (PROGRAM, at as u64, data)));
         done.pairs = pairs.len();
     }
 
-    // The program's strings written back into the room they share.
-    if !changed.is_empty() {
+    // The program's strings written back into the room they share, and the battles' scripts into theirs
+    // and what is left of the program's strings'. Where that is too little for the scripts, the
+    // strings the pack leaves as they are that the game repeats are written once, which leaves more.
+    if !changed.is_empty() || !said.is_empty() {
         let file = program_text::program_file(disc)?;
-        match program_text::write_strings(&file, &rooms, &changed) {
+        let mut strings = if changed.is_empty() {
+            Ok(program_text::Written::default())
+        } else {
+            program_text::write_strings(&file, &rooms, &changed)
+        };
+        if let Ok(written) = &strings {
+            (done.program_moved, done.program_once) = (written.moved, written.once);
+            done.program_room = (written.used, written.room);
+        }
+        if !said.is_empty() {
+            let scripts = battle::scripts(&file, codes)?;
+            let left = strings.as_ref().map(|written| written.left.as_slice()).unwrap_or_default();
+            let mut battles = battle::write_scripts(&file, &scripts, &said, left, codes)?;
+            if battles.is_err() && strings.is_ok() {
+                let mut all = program_text::repeated(&own_text[PROGRAM_SECTION], &rooms, &changed);
+                done.repeated = all.len();
+                all.extend(changed.clone());
+                if let Ok(written) = program_text::write_strings(&file, &rooms, &all) {
+                    battles = battle::write_scripts(&file, &scripts, &said, &written.left, codes)?;
+                    strings = Ok(written);
+                }
+            }
+            match battles {
+                Ok(written) => done.battles = written,
+                Err(problem) => refusals.push(problem),
+            }
+        }
+        match strings {
             Ok(written) => {
-                (done.program_moved, done.program_once) = (written.moved, written.once);
-                done.program_room = (written.used, written.room);
                 let to_program = written.patches.into_iter().map(|(at, data)| (PROGRAM, at as u64, data));
                 patches.extend(to_program);
             }
             Err(problem) => refusals.push(problem),
         }
+        // After the program's strings, whose patches clear the room they leave.
+        let scripts = std::mem::take(&mut done.battles.patches);
+        patches.extend(scripts.into_iter().map(|(at, data)| (PROGRAM, at as u64, data)));
     }
 
     // Each changed area rebuilt, and put where it fits: in its own sectors if it still fits there,

@@ -50,20 +50,60 @@
 //!
 //! The strings are section `battle`, each numbered by its offset in the program's file, which no later
 //! finding changes. They are in no stretch of the text of section `program` (see `program::TEXT`).
+//!
+//! Putting changed strings back (`write_scripts`). A string is found by reading its script from the
+//! start, and nothing in a script says where anything else in it is, so a script with strings of
+//! other lengths reads as well; and nothing but the table points at a script, so a script can go
+//! anywhere in what the program loads, as a whole, with its entry of the table changed. The program's
+//! file cannot grow, so the scripts a pack changes share the room they had between them, 11,004 bytes
+//! if every one changes, the 94 bytes no routine reads included, and then take what the program's own
+//! strings leave of theirs when the pack changes those too (see `program::Written::left`). Where that
+//! is not enough, the program's strings the pack leaves as they are and the game repeats are written
+//! once, which leaves about 20,000 bytes more (see `program::repeated`). The game's routine that skips a
+//! string takes the byte after a `RUN` ($0A, see `vwf`) with it, which is always a character's, so it
+//! finds the end of a string with runs where the text ends (`skipped` checks each).
+//!
+//! The string shown when the party wins had 48 bytes, the first place of the list of the battle's last
+//! messages: a longer one, as the game's own of battle 217 is (132 bytes), is written over from there
+//! on by the messages after it. When a pack changes one, the build makes the game show it from the
+//! script itself, whatever its length, and leave its place in the list alone (`SHOW_WON`).
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::sync::Arc;
 
 use super::program::{PROGRAM_BASE, program_file};
 use super::{ByteCodes, image_error, read_text};
-use crate::error::Result;
+use crate::error::{Error, Result};
+use crate::placement::{pack_room, share_room};
+use crate::platforms::asm_mips::assemble;
 use crate::platforms::mips::number;
 use crate::platforms::ps1::Disc;
+use crate::platforms::ps1::exe;
+use crate::script::string_name;
 
 pub const BATTLE_SECTION: &str = "battle";
 /// Where the table of the scripts is in the program's file, and how many entries it has.
 pub const SCRIPTS: usize = 0x9_8048;
 pub const SCRIPT_COUNT: usize = 56;
+/// Where the scripts end, just past the zero byte that ends the last one.
+pub const SCRIPTS_END: usize = 0x9_AC24;
+/// The battle's window: cells across, each a glyph of the small font wide. It has as many lines as
+/// the dialogue's.
+pub const COLUMNS: usize = 18;
+
+/// What a translator is told about the speeches. The bytes are counted by a test.
+pub const LIMITS: &str = "the battle's window shows 4 lines of 216 pixels, 204 in a spoken line ({SAY}); Latin letters, \
+                          digits, spaces and punctuation are each drawn at their own width, from 2 to 9 pixels and 4 \
+                          for a space, so a line holds about 34 of them (12 pixels each with the build option \
+                          full-width), and a kana, a kanji or a mark of the game's own font takes 12; lines are \
+                          broken at spaces, and a {WAIT} is put in where the window would fill, counting a name the \
+                          game fills in as 72 pixels, a number as 72 and a word as 96 (with wrapping off, a line \
+                          wider than the window is refused); a string may be longer than the game's own: the scripts \
+                          a pack changes, each a battle's speeches in one piece, share the room they had between \
+                          them, 11,004 bytes if every one changes, and what the strings of program leave of theirs, \
+                          those the game repeats being written once where that is needed; a letter drawn at its own width taking one byte and each run of them one \
+                          more, a kana one, and the pairs of letters a pack writes most a byte for two";
 /// The number of the battle the table's first entry is for.
 pub const FIRST_BATTLE: u32 = 200;
 
@@ -211,27 +251,237 @@ pub fn battle_text(disc: &Disc) -> Result<Arc<BattleText>> {
     })
 }
 
-/// The strings of every battle's script, in a program's file.
-pub fn read_battles(file: &[u8], codes: &ByteCodes) -> Result<BattleText> {
-    let mut lines = BTreeMap::new();
+/// A battle's script, as it is in the program's file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BattleScript {
+    pub battle: u32,
+    /// From its first byte to just past the one where the game stops reading.
+    pub bytes: Range<usize>,
+    /// Where the next script starts: what is between is read by no routine.
+    pub end: usize,
+    /// Where each of its strings starts, and when the battle shows it.
+    pub strings: Vec<(usize, When)>,
+}
+
+/// Every battle's script, in the order of the table, which is that of the file.
+pub fn scripts(file: &[u8], codes: &ByteCodes) -> Result<Vec<BattleScript>> {
+    let mut found: Vec<BattleScript> = Vec::new();
     for entry in 0..SCRIPT_COUNT {
         let battle = FIRST_BATTLE + entry as u32;
         let start = number(file, SCRIPTS + 4 * entry)
             .and_then(|address| address.checked_sub(PROGRAM_BASE))
             .filter(|start| (*start as usize) < file.len());
-        let Some(start) = start else {
+        let Some(start) = start.map(|start| start as usize) else {
             return image_error(format!("the program has no script for battle {battle} where its table says"));
         };
-        let (strings, _) = match read_script(file, start as usize, codes) {
+        let (strings, stop) = match read_script(file, start, codes) {
             Ok(read) => read,
             Err(problem) => return image_error(format!("battle {battle}: {problem}")),
         };
-        for (at, when) in strings {
+        found.push(BattleScript { battle, bytes: start..stop + 1, end: stop + 1, strings });
+    }
+    for index in 0..found.len() {
+        let next = found.get(index + 1).map_or(SCRIPTS_END, |script| script.bytes.start);
+        found[index].end = next.max(found[index].bytes.end);
+    }
+    Ok(found)
+}
+
+/// The strings of every battle's script, in a program's file.
+pub fn read_battles(file: &[u8], codes: &ByteCodes) -> Result<BattleText> {
+    let mut lines = BTreeMap::new();
+    for script in scripts(file, codes)? {
+        for (at, when) in script.strings {
             let (length, _) = read_text(&file[at..], codes).unwrap_or_default();
-            lines.insert(at as u32, Line { battle, when, data: file[at..at + length].to_vec() });
+            lines.insert(at as u32, Line { battle: script.battle, when, data: file[at..at + length].to_vec() });
         }
     }
     Ok(lines)
+}
+
+// --- putting the scripts back ------------------------------------------------
+
+/// Makes the game show the string for a battle won from the script, and not from the first place of
+/// the list of the battle's last messages, which holds 48 bytes: the routine that fills the list no
+/// longer copies it there, and the task that shows the list ($80043144) gives the window the string
+/// itself, whose address is at $800E2FC0, where there is one. The rest of the list is as it was.
+const SHOW_WON: &str = "
+        org $80042BD0           ; the copy into the list, whose delay slot sets a register no one reads
+        nop
+        org $800431C4           ; the first message: the script's own, or the first of the list
+        lui   a1, %hi($800E2FC0)
+        lw    a1, %lo($800E2FC0)(a1)
+        lui   a0, %hi($800E321C)
+        bnez  a1, .shown
+        lw    a0, %lo($800E321C)(a0)
+        lui   a1, %hi($800FDB28)
+        addiu a1, a1, %lo($800FDB28)
+.shown:
+        nop
+        nop
+        jal   $8002681C
+        nop
+";
+
+/// The words of the game's code that `SHOW_WON` counts on, by address: the call that copies the
+/// string, and the call that gives the window its first message.
+const WON_CALLS: [(u32, u32); 2] = [(0x8004_2BD0, 0x0C00_CCE2), (0x8004_31E8, 0x0C00_9A07)];
+
+/// What writing the changed scripts back gave.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Written {
+    /// The bytes to write in the program's file, each with its offset, in this order.
+    pub patches: Vec<(usize, Vec<u8>)>,
+    /// How many scripts changed, and how many of them moved.
+    pub scripts: usize,
+    pub moved: usize,
+    /// The bytes the changed scripts take, the room they had between them, and how many of the bytes
+    /// are in the room the program's strings left.
+    pub used: usize,
+    pub room: usize,
+    pub elsewhere: usize,
+}
+
+/// How many bytes the game's routine that skips a string of a script ($800349E8) goes over before the
+/// zero byte it stops at: $01 to $0A and $0C take the next byte with them, $0F the next, and the one
+/// after if the next is a zero byte.
+pub fn skipped(data: &[u8]) -> Option<usize> {
+    let mut at = 0;
+    loop {
+        at += match *data.get(at)? {
+            0x00 => return Some(at),
+            0x01..=0x0A | 0x0C => 2,
+            0x0F if *data.get(at + 1)? == 0 => 3,
+            0x0F => 2,
+            _ => 1,
+        };
+    }
+}
+
+/// A script with some of its strings changed: `changed` gives each by its offset, without its zero
+/// byte.
+fn script_with(file: &[u8], script: &BattleScript, changed: &BTreeMap<u32, Vec<u8>>, codes: &ByteCodes) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut at = script.bytes.start;
+    for (start, _) in &script.strings {
+        let Some(data) = changed.get(&(*start as u32)) else { continue };
+        let (length, _) = read_text(&file[*start..], codes).unwrap_or_default();
+        out.extend(&file[at..*start]);
+        out.extend(data);
+        at = start + length;
+    }
+    out.extend(&file[at..script.bytes.end]);
+    out
+}
+
+/// Write the scripts of the battles whose strings a pack changes back into the program's file (see the
+/// module's comment). `changed` gives each string by its offset, as its new bytes without the zero
+/// byte that ends it, and `spare` the room the program's own strings left, as offsets in the file.
+///
+/// What it cannot place, it says, in words a translator can act on.
+pub fn write_scripts(
+    file: &[u8],
+    scripts: &[BattleScript],
+    changed: &BTreeMap<u32, Vec<u8>>,
+    spare: &[Range<usize>],
+    codes: &ByteCodes,
+) -> Result<std::result::Result<Written, String>> {
+    let name = |offset: u32| string_name(BATTLE_SECTION, offset);
+    // A string the game would not find the end of would take the rest of its script with it.
+    let unread: Vec<String> = changed
+        .iter()
+        .filter(|(_, data)| skipped(&[data.as_slice(), &[0]].concat()) != Some(data.len()))
+        .map(|(offset, _)| {
+            format!(
+                "string {}: the game would not find where it ends, and would read the rest of the battle's script \
+                 wrong: take out what it writes by its bytes ({{RUN}}, {{B:..}}, {{K:....}}, {{W:....}})",
+                name(*offset)
+            )
+        })
+        .collect();
+    if !unread.is_empty() {
+        return Ok(Err(unread.join("\n")));
+    }
+
+    let moving: Vec<(&BattleScript, Vec<u8>)> = scripts
+        .iter()
+        .filter(|script| script.strings.iter().any(|(at, _)| changed.contains_key(&(*at as u32))))
+        .map(|script| (script, script_with(file, script, changed, codes)))
+        .collect();
+    // Each changed script brings its room, with the bytes no routine reads after it. A script left as
+    // it is brings those bytes alone, and the program's strings what they left; neither needs any.
+    let anywhere = 0..usize::MAX;
+    let mut needs: Vec<(usize, usize, usize, Range<usize>)> = moving
+        .iter()
+        .map(|(script, bytes)| (script.bytes.start, script.end - script.bytes.start, bytes.len(), anywhere.clone()))
+        .collect();
+    let left_alone = scripts.iter().filter(|script| moving.iter().all(|(other, _)| other.battle != script.battle));
+    let unread = left_alone.map(|script| script.bytes.end..script.end);
+    let gives = unread.chain(spare.iter().cloned()).filter(|room| !room.is_empty());
+    needs.extend(gives.map(|room| (room.start, room.len(), 0, anywhere.clone())));
+    let placed = |places: &[Option<usize>]| places[..moving.len()].iter().all(Option::is_some);
+    let mut shared = share_room(&needs, None);
+    if !placed(&shared.1) {
+        shared = pack_room(&needs, None);
+    }
+    let (stretches, places, largest) = shared;
+    let used = moving.iter().map(|(_, bytes)| bytes.len()).sum();
+    let room = needs[..moving.len()].iter().map(|need| need.1).sum();
+    if !placed(&places) {
+        let lines: String = moving
+            .iter()
+            .zip(&places)
+            .filter(|(_, place)| place.is_none())
+            .map(|((script, bytes), _)| {
+                let first = script.strings.iter().map(|(at, _)| *at as u32).find(|at| changed.contains_key(at));
+                let first = first.map(name).unwrap_or_default();
+                format!("\n  battle {} ({first} on) needs {} bytes", script.battle, bytes.len())
+            })
+            .collect();
+        let all: usize = needs.iter().map(|need| need.1).sum();
+        return Ok(Err(format!(
+            "the speeches of some battles found no place: those of the battles a pack changes, each battle's in one \
+             piece, share the room they had between them, {room} bytes here, and {} bytes more that the strings \
+             of section program leave, and this pack's need {used}; the largest piece left has {largest}. Shorter \
+             text in any of them makes room, and so do shorter strings of program, above all the same text where \
+             the game's own repeats{lines}",
+            all - room
+        )));
+    }
+
+    let mut written = Written { scripts: moving.len(), used, room, ..Written::default() };
+    // The room the changed scripts had is cleared first; what the program's strings left already is.
+    for (script, _) in &moving {
+        written.patches.push((script.bytes.start, vec![0; script.end - script.bytes.start]));
+    }
+    debug_assert!(!stretches.is_empty());
+    for ((script, bytes), place) in moving.iter().zip(&places) {
+        let place = place.expect("every script has a place");
+        written.moved += usize::from(place != script.bytes.start);
+        written.elsewhere += if (SCRIPTS..SCRIPTS_END).contains(&place) { 0 } else { bytes.len() };
+        written.patches.push((place, bytes.clone()));
+        let entry = SCRIPTS + 4 * (script.battle - FIRST_BATTLE) as usize;
+        written.patches.push((entry, (place as u32 + PROGRAM_BASE).to_le_bytes().to_vec()));
+    }
+    let won = |(at, when): &(usize, When)| *when == When::Won && changed.contains_key(&(*at as u32));
+    if moving.iter().any(|(script, _)| script.strings.iter().any(won)) {
+        written.patches.extend(show_won(file)?);
+    }
+    Ok(Ok(written))
+}
+
+/// The changes to the program's file that make the game show the string for a battle won from its
+/// script (see `SHOW_WON`). Refused where the file does not have the calls there.
+fn show_won(file: &[u8]) -> Result<Vec<(usize, Vec<u8>)>> {
+    for (address, call) in WON_CALLS {
+        if number(file, exe::offset(file, address, 4)?) != Some(call) {
+            return Err(Error::Image(format!(
+                "the program's file does not have the call that shows a battle's last messages at ${address:08X} \
+                 ({call:08X}), which the build changes: it is not the game's own file"
+            )));
+        }
+    }
+    exe::code_patches(file, &assemble(SHOW_WON, &[])?.segments)
 }
 
 /// What a translator is told about section `battle`: with no number, about the section's file, and
@@ -245,8 +495,10 @@ pub fn note(number: Option<u32>) -> Option<String> {
              numbers have gaps. It is written as the dialogue is, and shown in the battle's window: 4 lines of 18 \
              cells, each a little smaller than the field's. A line longer than the window goes on at the start of \
              the next by itself, and a full window scrolls. A speech starts with who speaks, on a line of its own, \
-             then {SAY}; a {CLEAR} before the name starts it in an empty window. Several bosses speak in more than \
-             one battle."
+             then {SAY}; a {CLEAR} before the name starts it in an empty window. The window closes as soon as a \
+             string ends, so a string keeps the {WAIT}, {HOLD} or {PAUSE:..} the game's own ends with; one that a \
+             question follows ends with a line break instead, and the question's はい and いいえ go on that new \
+             line. Several bosses speak in more than one battle."
                 .to_string(),
         );
     };

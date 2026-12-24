@@ -6,7 +6,8 @@
 //! and read it back without loss. The dialogue can be changed, longer than the game's own and with
 //! characters its font lacks (see `insert`), and so can the program's text, its strings sharing the
 //! room they had between them, and the menus' labels, each in its slot (see `program`). What the
-//! bosses say cannot be changed yet.
+//! bosses say can be changed too, longer than the game's own, a battle's script moving as a whole
+//! where it needs more room (see `battle`).
 //!
 //! Where things are. The disc holds one large archive, `GOD.DAT`, with no header of its own. Its
 //! table of contents is in the program the console starts, `SLPS_009.44`, at offset $86F64 of the
@@ -753,7 +754,18 @@ static KINDS: [TextKind; 4] = [
         trial: Some(("menu.687388", "menu.687438")),
         ..TextKind::new("menu", is_menu)
     },
-    TextKind { numbered_by_place: true, ..TextKind::new("battle", is_battle) },
+    TextKind {
+        insert: true,
+        grow: true,
+        new_characters: true,
+        wrap: true,
+        numbered_by_place: true,
+        limits: battle::LIMITS,
+        // What the first boss says as his battle starts, and the longest speech but one of the game,
+        // so long that the script moves.
+        trial: Some(("battle.622890", "battle.627507")),
+        ..TextKind::new("battle", is_battle)
+    },
 ];
 
 /// The adapter itself: what the rest of this module knows, on the contract every game follows.
