@@ -180,7 +180,7 @@ fn a_battle_s_script_is_read_command_by_command() {
     assert_eq!(read, Ok((strings, 36)));
     // The strings of the start are read only before the rest: after it, the game stops at them.
     assert_eq!(script("0B 00 01 A2 00 00"), Ok((vec![], 2)));
-    assert_eq!(script("14 A2 00 03 A2 00 00"), Ok((vec![(1, When::Lost), (4, When::AfterFirstRound)], 6)));
+    assert_eq!(script("14 A2 00 03 A2 00 00"), Ok((vec![(1, When::Settled), (4, When::AfterFirstRound)], 6)));
     // $04 is a setting as the battle starts, and where the game stops after it; a question follows
     // only a string of the rest.
     assert_eq!(script("04 0B 00 04 0C A2 00"), Ok((vec![], 3)));
@@ -597,7 +597,7 @@ fn the_bosses_speeches_are_read_from_the_battles_scripts() {
     assert_eq!(lines.len(), 144);
     assert_eq!(count(|when| *when == When::Start), 29);
     assert_eq!(count(|when| *when == When::Won), 10);
-    assert_eq!(count(|when| *when == When::Lost), 3);
+    assert_eq!(count(|when| *when == When::Settled), 3);
     assert_eq!(count(|when| matches!(when, When::Yes | When::No)), 2 * ANSWERS.len());
     for (yes, no) in ANSWERS {
         assert_eq!((lines[&yes].when, lines[&no].when), (When::Yes, When::No));

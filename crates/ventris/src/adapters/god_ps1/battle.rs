@@ -17,8 +17,12 @@
 //!   at $80042B18 copies it, with the routine at $80033388, into the list of the battle's last
 //!   messages at $800FDB28, which takes 48 bytes for each; the experience, the money and an item the
 //!   party wins are written after it, 48 bytes on each time.
-//! - $14 and a string: shown when the party loses, in place of 「…はまけてしまった・・・」. Only
-//!   battles 238 to 240 have one.
+//! - $14 and a string: shown when the battle ends with neither side beaten, which the game notes at
+//!   $800E3072; the task at $80043544 gives the window the string itself. Only battles 238 to 240,
+//!   against the party's own anger, sorrow and anxiety, have one: that the feeling is gone. The
+//!   routine at $80039704 ends 238 so when the monster has all its hit points, 240 when three fields
+//!   of the record of each member standing are empty (by what the monsters say, what they wear and
+//!   hold), and 239 when both hold. A party that loses sees the game's own 「…はまけてしまった・・・」.
 //! - $05 and one byte, and $04, $08, $0D and $12 alone: settings of the battle.
 //!
 //! The routine that skips a string there, $800349E8, reads it as the dialogue's own routine does:
@@ -123,8 +127,8 @@ pub enum When {
     Start,
     /// When the party wins ($02).
     Won,
-    /// When the party loses ($14).
-    Lost,
+    /// When the battle ends with neither side beaten ($14).
+    Settled,
     /// Once the first round is over ($03).
     AfterFirstRound,
     /// When the count of rounds is this number ($07).
@@ -163,7 +167,7 @@ fn first_command(command: u8) -> Option<Follows> {
     match command {
         0x01 => Some(Follows { bytes: 0, string: Some(When::Start) }),
         0x02 => Some(Follows { bytes: 0, string: Some(When::Won) }),
-        0x14 => Some(Follows { bytes: 0, string: Some(When::Lost) }),
+        0x14 => Some(Follows { bytes: 0, string: Some(When::Settled) }),
         0x05 => bytes(1),
         0x04 | 0x08 | 0x0D | 0x12 => bytes(0),
         _ => None,
@@ -490,15 +494,15 @@ pub fn note(number: Option<u32>) -> Option<String> {
     let Some(number) = number else {
         return Some(
             "What the bosses say in battle, from the scripts of the battles the story sets (battles 200 to 255, in \
-             the order of the program's file), and the messages that take the place of the battle's own when one \
-             of them starts, is won or is lost. A string is named by where it is in the program's file, so the \
-             numbers have gaps. It is written as the dialogue is, and shown in the battle's window: 4 lines of 18 \
-             cells, each a little smaller than the field's. A line longer than the window goes on at the start of \
-             the next by itself, and a full window scrolls. A speech starts with who speaks, on a line of its own, \
-             then {SAY}; a {CLEAR} before the name starts it in an empty window. The window closes as soon as a \
-             string ends, so a string keeps the {WAIT}, {HOLD} or {PAUSE:..} the game's own ends with; one that a \
-             question follows ends with a line break instead, and the question's はい and いいえ go on that new \
-             line. Several bosses speak in more than one battle."
+             the order of the program's file), and the messages that take the place of the battle's own when one of \
+             them starts, is won, or ends with neither side beaten. A string is named by where it is in the program's \
+             file, so the numbers have gaps. It is written as the dialogue is, and shown in the battle's window: 4 \
+             lines of 18 cells, each a little smaller than the field's. A line longer than the window goes on at the \
+             start of the next by itself, and a full window scrolls. A speech starts with who speaks, on a line of \
+             its own, then {SAY}; a {CLEAR} before the name starts it in an empty window. The window closes as soon \
+             as a string ends, so a string keeps the {WAIT}, {HOLD} or {PAUSE:..} the game's own ends with; one that \
+             a question follows ends with a line break instead, and the question's はい and いいえ go on that new line. \
+             Several bosses speak in more than one battle."
                 .to_string(),
         );
     };

@@ -380,7 +380,8 @@ Each game's limits are given by `ventris games`. What follows is what else a pac
 - Four kinds of text can be changed: the dialogue, in the sections `096` to `188`, one for each area of the
   game; the program's own text, in `program` (shops, help pages, the names of items, monsters and places,
   battle messages); the labels of the menus, in `menu`; and what the bosses say in battle, in `battle`, with
-  the messages that take the place of the battle's own when such a battle starts, is won or is lost.
+  the messages that take the place of the battle's own when such a battle starts, is won, or ends with
+  neither side beaten.
 - The window shows 4 lines of 224 pixels; a kana, kanji or mark of the game's own font is 14 pixels wide, so
   a line of Japanese holds 16. After `{SAY}`, which starts a spoken line and draws its 「, the lines that
   follow start under its first character, 14 pixels in, so a spoken line has 210. Changed lines are broken at
