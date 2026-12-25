@@ -388,14 +388,16 @@ Each game's limits are given by `ventris games`. What follows is what else a pac
   language (`©`, `™`, or a letter of another language) may take another byte in a later version of the pack,
   and a language that is not there, such as Vietnamese, has none fixed: keep such characters out of the names
   under "a saved game" below. In a string that has Chinese, Japanese or Korean, only ASCII and what the game's
-  font lacks are drawn so. A narrow letter takes one byte, and a wide character two. The renderer is put in
-  only when a changed string needs it. Numbers and names the game itself writes come out narrow too.
+  font lacks are drawn so. A narrow letter takes one byte, and a wide character two. Numbers and names the game
+  itself writes come out narrow too, once a changed string has a narrow letter.
 - In dialogue the first line is who speaks, when the second opens with a quote or a bracket; three lines
   show below it. Lines are fitted to 504 pixels in a scene, about 55 letters of English, and to 424 over the
   map, about 50. A string takes 400 bytes. A question with answers to choose from has as many lines as the
   game's own, an answer in each of the last, and they are never joined or broken.
-- `{WIDTH:xx}` and `{ADVANCE:xx}` set the size of what follows them, to the end of the string, and lines are
-  measured by it.
+- `{WIDTH:xx}`, `{HEIGHT:xx}`, `{ADVANCE:xx}` and `{LINE_STEP:xx}` set the size of what follows them. The game
+  has them in a few strings of `program`: keep them there, as the strings drawn after one may count on its size.
+  A build refuses them in text whose lines it fits to a box, where the game has none. In any string it refuses a
+  byte written alone, such as `{2E}`, and a value of `00` that the game's own string does not have.
 - `《term》` in dialogue is a link to the glossary: write the term as the stage's `-info` section has it, or the
   link finds nothing. A build refuses a line whose link does not match, and that includes a line the pack
   leaves in Japanese when the pack translates the term it links to: translate the two together. `{HERO}`,
@@ -403,8 +405,10 @@ Each game's limits are given by `ventris games`. What follows is what else a pac
   characters (6 for the squad, 10 for the hero's full name).
 - A battle line shows 2 lines of 462 pixels, about 50 letters each, and takes 255 bytes. A stage's caption
   is one line of 552 pixels, a condition 3 lines of 464, the condition of the SR point 3 of 494. The
-  window shows 3 lines of victory and 3 of defeat in all, however many conditions there are: keep each to a
-  line. A synopsis has 11 lines of 448 pixels, and a summary on the load screen 3 of 384.
+  window shows 3 lines of victory and 3 of defeat in all, for the conditions that hold at the time: keep each
+  to a line where you can. A stage's list has those of its later parts too, and only its code says which hold
+  together, so a build does not count them. A synopsis has 11 lines of 448 pixels, and a summary on the load
+  screen 3 of 384.
 - The prologue's lines are fitted to 528 pixels, and a string has no more of them than the game's own.
 - Menus, names, help pages and the credits are drawn as written: the build does not know the box of each,
   and breaks no lines there. Many labels have a number or another label beside them at a fixed place, so
@@ -419,8 +423,11 @@ Each game's limits are given by `ventris games`. What follows is what else a pac
   game also names a squad after its pilot or its unit, or takes the name from the map (`map-squads`): these
   may be longer, and are then kept outside the save, under a number that is the same in every version of a
   pack. So a squad named so shows the pack's present text, and one whose name is in the save itself the text
-  it had, until the player forms the squad again. Do not take a name of `pilots`, `compdata` or `map-squads`
-  out of a pack once it is released: a save may have its number.
+  it had, until the player forms the squad again. A name that a later version of the pack no longer has shows as
+  the game's own.
+- A letter in a save that the build has no glyph for, as no string of the pack has it any more, is drawn without
+  its accent if it is one of a western European language, and as a blank if it is not. A build cannot have every
+  letter: each takes a place the game needs for its own characters.
 - `program.3387664` and `program.3388304` are the titles of the saves in the console's own browser, which has
   wide characters only: 19 at most, the first 11 on one line and the rest on the next. ASCII letters are made
   wide, and letters with accents are refused.

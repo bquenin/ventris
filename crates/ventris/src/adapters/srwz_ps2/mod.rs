@@ -265,8 +265,9 @@ const MADE_IN_CODE: [&[u32]; 9] = [
     &[0x29_25AC, 0x29_25A4, 0x29_25BC, 0x29_25B8, 0x29_25C8, 0x29_25C0, 0x29_25D0],
     &[0x29_25FC, 0x29_25F8, 0x29_2608, 0x29_2600, 0x29_2610],
 ];
+const HEROES_SECTION: &str = "library-characters";
 /// The heroes' names in the library, which it shows as the player's own where it finds these in them:
-/// the string of `library-characters`, the program's copy of it, and the room for that.
+/// the string of `HEROES_SECTION`, the program's copy of it, and the room for that.
 const HEROES: [(u32, u32, usize); 2] = [(4000, 3400448, 23), (3970, 3400472, 15)];
 /// Strings of the program that the game compares with one another: the first is in the script, and a
 /// build gives the others the same text. They are the names the heroes have until the player changes them.
@@ -789,6 +790,9 @@ const NAMED_CODES: [(u8, &str); 8] = [
     (0x3C, "SHORT_NAME"),
     (0x3D, "SQUAD_NAME"),
 ];
+
+/// The codes that set the size of what follows them.
+const SIZE_CODES: std::ops::RangeInclusive<u8> = 0x32..=0x35;
 
 /// How many bytes follow a code of the drawing loop.
 fn code_bytes(code: u8) -> usize {

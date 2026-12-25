@@ -16,7 +16,9 @@
 //! (`FREE`). A saved game holds names of squads as bytes, so a letter must be the same byte in every
 //! build: `ASSIGNED` has the byte of each letter of the languages written with these alphabets, no two
 //! letters of one language with the same. Only characters outside one language's own take what byte is
-//! free. None is the first byte of a two-byte character, so the parts of the game that step through a
+//! free. A byte of a letter that a build does not have is drawn as the one nearest to it, or as a blank
+//! (`NEAREST`): every letter cannot be there, as the texture below has 420 cells, and each of the game's
+//! own characters on the screen takes one. None is the first byte of a two-byte character, so the parts of the game that step through a
 //! string a character at a time step over them rightly.
 //!
 //! Three more bytes (`FIRST_POINTER` and up) stand for a whole text kept somewhere else: the byte and
@@ -140,6 +142,34 @@ const ASSIGNED: [(u8, &str); 73] = [
     (0xFD, "þξо"),
     (0xFE, "ÿοп"),
 ];
+/// The letter or mark of ASCII that is drawn for each of these in a build that does not have it.
+const NEAREST: [(char, &str); 25] = [
+    ('A', "ÀÁÂÃÄÅÆ"),
+    ('C', "Ç"),
+    ('D', "Ð"),
+    ('E', "ÈÉÊË"),
+    ('I', "ÌÍÎÏ"),
+    ('N', "Ñ"),
+    ('O', "ÒÓÔÕÖØŒ"),
+    ('U', "ÙÚÛÜ"),
+    ('Y', "ÝŸ"),
+    ('a', "ªàáâãäåæ"),
+    ('c', "ç"),
+    ('d', "ð"),
+    ('e', "èéêë"),
+    ('i', "ìíîï"),
+    ('n', "ñ"),
+    ('o', "ºòóôõöøœ"),
+    ('s', "ß"),
+    ('u', "ùúûü"),
+    ('y', "ýÿ"),
+    ('-', "–—"),
+    ('\'', "‘’"),
+    ('"', "“”„«»"),
+    ('.', "·…"),
+    ('!', "¡"),
+    ('?', "¿"),
+];
 /// A short piece of the line the game draws under a glossary link, and how far it moves the pen.
 const UNDERLINE: u8 = 0xFF;
 const UNDERLINE_ADVANCE: u8 = 3;
@@ -204,6 +234,15 @@ pub fn assigned(used: &BTreeSet<char>) -> BTreeMap<char, Option<u8>> {
         found.entry(*char).or_insert_with(|| free.pop_first());
     }
     found
+}
+
+/// Every byte that is a letter in some build, and the character of ASCII nearest to it. A byte that several
+/// alphabets share is taken for the letter of a western language, as most packs are in one.
+fn letter_bytes() -> impl Iterator<Item = (u8, Option<char>)> {
+    let own = (' '..='~').filter(|char| MOVED.iter().all(|(moved, _)| moved != char));
+    let ascii = own.map(|char| (char as u8, Some(char))).chain(MOVED.map(|(char, byte)| (byte, Some(char))));
+    let nearest = |char: char| NEAREST.iter().find(|(_, chars)| chars.contains(char)).map(|(near, _)| *near);
+    ascii.chain(ASSIGNED.map(|(byte, chars)| (byte, chars.chars().find_map(nearest))))
 }
 
 /// The letters a build draws: the byte each is, how far each moves the pen, and its glyph.
@@ -397,10 +436,18 @@ pub fn added(letters: &Letters, texts: &[Vec<u8>], quotes: &[char], base: u32) -
     // The tables, by byte: the glyph a byte is (0 for none), counting from 1; and by glyph, its
     // advance. The last glyph is the one with no ink, for the spaces.
     let blank = letters.drawn.len() + 1;
+    data[0x100 + blank] = SPACE;
     for byte in letters.bytes.values().chain([&UNDERLINE]) {
         let glyph = letters.drawn.iter().position(|drawn| drawn == byte).map_or(blank, |at| at + 1);
         data[usize::from(*byte)] = glyph as u8;
         data[0x100 + glyph] = letters.advances[usize::from(*byte)];
+    }
+    // A saved game made with another build may hold a letter this one does not have. It is drawn as the one
+    // nearest to it, or as a blank: a byte that is no letter would take the one after it with it.
+    let had: BTreeSet<u8> = letters.bytes.values().copied().collect();
+    for (byte, nearest) in letter_bytes().filter(|(byte, _)| !had.contains(byte)) {
+        let glyph = nearest.and_then(|char| letters.byte(char)).map_or(blank as u8, |near| data[usize::from(near)]);
+        data[usize::from(byte)] = glyph;
     }
     for quote in quotes.iter().filter_map(|quote| letters.byte(*quote)) {
         data[TABLES + usize::from(quote)] = 1;

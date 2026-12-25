@@ -370,6 +370,30 @@ fn a_letter_keeps_its_byte_whatever_else_a_pack_uses() {
 }
 
 #[test]
+fn a_byte_of_a_letter_a_build_does_not_have_is_still_a_letter() {
+    // A saved game may hold any of them. A byte that is no letter would be taken for the first half of one
+    // of the game's own characters, and the letter after it for the second.
+    let every: String = (' '..='~').chain(['é', 'À', 'ß', 'Ж']).collect();
+    let bytes = |text: &str| letters::added(&narrow_letters(text), &[], &[], 0x80_0000).unwrap().data;
+    let (all, letters) = (bytes(&every), narrow_letters(&every));
+    let byte = |char: char| usize::from(letters.byte(char).unwrap());
+    let advance = |data: &[u8], char: char| data[0x100 + usize::from(data[byte(char)])];
+    for text in ["", "Ae", "АБВ"] {
+        let data = bytes(text);
+        for char in every.chars() {
+            assert!(data[byte(char)] != 0 && advance(&data, char) != 0, "{char} with {text:?}");
+        }
+        // The bytes the game reads for its own are none of ours.
+        assert!((0x81..=0x9F).chain(0xE0..=0xFC).chain(0x2E..=0x3D).chain([0, 0x0A]).all(|byte| data[byte] == 0));
+    }
+    // One with an accent is drawn as the letter without it, and one there is nothing for as a blank.
+    let few = bytes("Ae ");
+    assert_eq!((few[byte('é')], few[byte('À')]), (few[byte('e')], few[byte('A')]));
+    assert_eq!((few[byte('Ж')], few[byte('?')]), (few[byte(' ')], few[byte(' ')]));
+    assert_ne!(all[byte('é')], all[byte('e')]);
+}
+
+#[test]
 fn a_mark_is_drawn_in_one_cell_and_made_narrower_to_fit() {
     let letters = narrow_letters("SoWm");
     let ink = |cell: [u8; GLYPH_BYTES]| -> Vec<bool> {
@@ -398,24 +422,26 @@ fn what_stands_for_a_text_kept_elsewhere_has_no_byte_the_game_reads() {
 #[test]
 fn a_name_a_saved_game_may_hold_has_the_same_number_in_every_build() {
     use insert::{Elsewhere, Saved};
-    let build = |others: usize, name: &str| {
-        let mut elsewhere = Elsewhere::default();
+    let own = BTreeMap::from([(Saved::Pilot(7).place(), b"Own".to_vec()), (Saved::Unit(3).place(), b"Unit".to_vec())]);
+    let build = |others: usize, name: Option<&str>| {
+        let mut elsewhere = Elsewhere::new(own.clone());
         for number in 0..others {
             elsewhere.fit(format!("a string of the menus, {number}").into_bytes(), 8).unwrap();
         }
-        let field = elsewhere.fit_saved(Saved::Pilot(7), name.as_bytes().to_vec(), 16);
+        let field = name.map(|name| elsewhere.fit_saved(Saved::Pilot(7), name.as_bytes().to_vec(), 16));
         (field, elsewhere.texts())
     };
     // The bytes a save took from one build lead to the pilot's name in a later one, which keeps more
-    // texts elsewhere, or has a name that fits its place.
-    let (saved, _) = build(0, "A name of many letters");
+    // texts elsewhere, or has a name that fits its place, or no longer has the name.
+    let saved = build(0, Some("A name of many letters")).0.unwrap();
     let number = (0..letters::LONG_POINTERS).find(|number| letters::pointer(*number)[..] == saved[..]).unwrap();
-    for (others, name) in [(0, "A name of many letters"), (40, "Another name of many letters"), (40, "Short")] {
+    let names = [Some("A name of many letters"), Some("Another name of many letters"), Some("Short"), None];
+    for (others, name) in [0, 40].into_iter().flat_map(|others| names.map(|name| (others, name))) {
         let (field, texts) = build(others, name);
-        assert_eq!(texts[number], name.as_bytes());
-        assert_eq!(field, if name == "Short" { b"Short".to_vec() } else { saved.clone() });
+        assert_eq!(texts[number], name.unwrap_or("Own").as_bytes());
+        assert_eq!(field, name.map(|name| if name == "Short" { b"Short".to_vec() } else { saved.clone() }));
         // The others have numbers of their own.
-        assert_eq!(texts.iter().filter(|text| !text.is_empty()).count(), others + 1);
+        assert_eq!(texts.iter().filter(|text| !text.is_empty()).count(), others + 2);
     }
     let last_pilot = (PILOTS.end - PILOTS.start) / PILOT_RECORD - 1;
     let parts = [Saved::Part(0), Saved::Part(SQUAD_NAME_PARTS.len() - 1), Saved::MapSquad(0), Saved::MapSquad(327)];
@@ -651,6 +677,30 @@ fn a_choice_has_a_line_for_each_answer_its_record_counts_after_the_question() {
 }
 
 #[test]
+fn every_name_a_saved_game_may_hold_is_there_when_a_pack_does_not_have_it() {
+    use insert::Saved;
+    let Some(disc) = game() else { return };
+    let strings = strings(&disc).unwrap();
+    let lists = lz_varint::decompress(&disc.read_from(DATA_LISTS, 0).unwrap(), 0).unwrap().0;
+    let units = unit_names(&lists);
+    let names = insert::own_saved_names(&strings, &units);
+    let count = |places: std::ops::Range<usize>| names.range(places).count();
+    let (squads, first_unit, first_pilot) =
+        (Saved::MapSquad(0).place(), Saved::Unit(0).place(), Saved::Pilot(0).place());
+    let own = |section: &str| &strings.sections[section].1;
+    assert_eq!(count(0..squads), SQUAD_NAME_PARTS.len());
+    assert_eq!(count(squads..first_unit), own(MAP_SQUADS_SECTION).len());
+    let in_script = units.keys().filter(|number| own(DATA_LISTS_SECTION).contains_key(number)).count();
+    assert_eq!(count(first_unit..first_pilot), in_script);
+    let in_lists = own(PILOTS_SECTION).keys().filter(|number| *number % PILOT_STRIDE == 0).count();
+    assert_eq!(count(first_pilot..insert::SAVED_TEXTS), in_lists);
+    assert!(names.values().all(|name| !name.is_empty()));
+    // What stands for a unit's name takes three bytes, in the room of the game's own.
+    let shortest = units.keys().filter_map(|number| own(DATA_LISTS_SECTION).get(number)).map(Vec::len).min();
+    assert!(shortest >= Some(3));
+}
+
+#[test]
 fn a_string_that_is_no_longer_in_the_script_may_stay_in_a_pack_unchanged() {
     // Versions of ventris that could only extract this game had 41 strings more in its script.
     let Some(disc) = game() else { return };
@@ -659,7 +709,9 @@ fn a_string_that_is_no_longer_in_the_script_may_stay_in_a_pack_unchanged() {
         let strings = BTreeMap::from([(number, text.to_string()), (SAME_STRINGS[0].0, first.to_string())]);
         // The second string is refused whatever the first is, so that no image is written.
         let refused = BTreeMap::from([(0, "A squad with a name of many letters".to_string())]);
-        let script = Script::from([("program".to_string(), strings), ("squads".to_string(), refused)]);
+        let library = BTreeMap::from([(4000, "Rand Travis".to_string())]);
+        let sections = [("program", strings), ("squads", refused), ("library-characters", library)];
+        let script: Script = sections.into_iter().map(|(section, strings)| (section.to_string(), strings)).collect();
         let said = message(insert::build(&disc, &script, &output, &BuildOptions::default()));
         assert!(said.contains("string squads.000") && !output.exists(), "{said}");
         said
@@ -672,6 +724,9 @@ fn a_string_that_is_no_longer_in_the_script_may_stay_in_a_pack_unchanged() {
     assert!(!build(3_388_480, "Rand", "Rand").contains("program."));
     assert!(build(3_388_480, "Randy", "Rand").contains("string program.3388480 is a copy of program.3372800"));
     assert!(build(3_247_208, "000", "Rand").contains("string program.3247208 is not for a translation"));
+    // His full name, which the library has too.
+    assert!(!build(3_400_448, "Rand Travis", "Rand").contains("program."));
+    assert!(build(3_400_448, "Rand", "Rand").contains("string program.3400448 is a copy of library-characters.4000"));
 }
 
 #[test]
@@ -688,11 +743,18 @@ fn a_build_says_which_strings_do_not_fit_and_why() {
     set("flow-info", CHART_NUMBER, "Episode");
     set("squads", 0, "A squad with a name of many letters");
     set("battle_267", 13_412, &"I will show you how I fight! ".repeat(6));
-    // Ten characters the pen moves 64 pixels for, then eight on the line after such a tag, and a line of
-    // small letters, which fits.
+    // A size of its own in text that is fitted to a box: by name and by number, smaller and larger, on the
+    // line of the speaker, and one no byte holds. Then the byte of such a tag alone, and that of a line break.
     set("battle_267", 13443, &format!("{{ADVANCE:40}}{}", "あ".repeat(10)));
     set("battle_267", 13482, &format!("{{34:40}}あ\n{}", "あ".repeat(8)));
     set("battle_267", 13521, &format!("{{WIDTH:08}}{{ADVANCE:08}}{}", "I will fight! ".repeat(11)));
+    set("battle_267", 13_574, "{ADVANCE:4040404040404040}{SQUAD_NAME}");
+    set("battle_267", 13_611, "{34}{40}ああああああああああ");
+    set("stg_010", 17_696, "{ADVANCE:40}Geraba\n\"ああああああああああ\"");
+    set("program", 3_368_456, "OK{2E}and more");
+    // A tag whose value is the byte that ends a string, where the game's own string has it, and where not.
+    set("program", 3_390_176, "{31:00}Normal play, new or repeat");
+    set("program", 3_390_864, "{31:00}Back");
     // The SR point's condition; a squad's name that a stage's own command gives; a glossary term, whose
     // lines stay as they are; a question with one answer of its two.
     set("stg_024-info", 116_800, "Win\nwithin\nnine\nturns.");
@@ -715,8 +777,14 @@ fn a_build_says_which_strings_do_not_fit_and_why() {
         ("program.3372800", "takes 10 bytes, and there is room for 7: shorten it"),
         ("flow-info.73392", "must end with ００"),
         ("squads.000", "takes 35 bytes, and there is room for 22: shorten it"),
-        ("battle_267.13443", "wider than the battle band, 462 pixels"),
-        ("battle_267.13482", "wider than the battle band, 462 pixels"),
+        ("battle_267.13443", "has {ADVANCE:40}, and lines are fitted to the size the game draws them in"),
+        ("battle_267.13482", "has {34:40}, and lines are fitted"),
+        ("battle_267.13521", "has {WIDTH:08}, and lines are fitted"),
+        ("battle_267.13574", "has {ADVANCE:4040404040404040}, and lines are fitted"),
+        ("battle_267.13611", "has the tag {34}, a byte alone"),
+        ("stg_010.17696", "has {ADVANCE:40}, and lines are fitted"),
+        ("program.3368456", "has the tag {2E}, a byte alone"),
+        ("program.3390864", "has {31:00}, whose zero byte ends the string"),
         ("stg_024-info.116800", "takes 4 lines, and the condition of the SR point shows 3: shorten it"),
         ("stg_033-info.100696", "takes 30 bytes, and there is room for 22: shorten it"),
         ("stg_001.34000", "links to '"),
@@ -731,7 +799,7 @@ fn a_build_says_which_strings_do_not_fit_and_why() {
             "{name}\n{said}"
         );
     }
-    for name in ["battle_267.13521", "program.3429600"] {
+    for name in ["program.3429600", "program.3390176"] {
         assert!(!said.contains(name), "{name}\n{said}");
     }
 }

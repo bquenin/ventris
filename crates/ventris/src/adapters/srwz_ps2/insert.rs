@@ -20,7 +20,6 @@
 //! take. A file that grows out of its sectors moves to a part of the disc that nothing uses: its place
 //! is in the disc's directory and in `VMAP.DAT`.
 
-use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -231,17 +230,42 @@ impl Saved {
     }
 }
 
+/// The game's own text of every string a saved game may hold, by its number.
+pub fn own_saved_names(strings: &Strings, units: &HashMap<u32, usize>) -> BTreeMap<usize, Vec<u8>> {
+    let mut names = BTreeMap::new();
+    for section in [PROGRAM_SECTION, MAP_SQUADS_SECTION, DATA_LISTS_SECTION, PILOTS_SECTION] {
+        for (number, name) in strings.sections.get(section).into_iter().flat_map(|(_, own)| own) {
+            let string = match section {
+                PROGRAM_SECTION => SQUAD_NAME_PARTS.iter().position(|part| part == number).map(Saved::Part),
+                MAP_SQUADS_SECTION => Some(Saved::MapSquad(*number as usize)),
+                DATA_LISTS_SECTION => units.get(number).map(|unit| Saved::Unit(*unit)),
+                _ => (number % PILOT_STRIDE == 0).then_some(Saved::Pilot((number / PILOT_STRIDE) as usize)),
+            };
+            names.extend(string.map(|string| (string.place(), name.clone())));
+        }
+    }
+    names
+}
+
 /// The texts the program's new part holds, by the bytes that stand for each. Their numbers are in this
 /// order: the short ones, those a saved game may hold, and the others.
-#[derive(Default)]
 pub struct Elsewhere {
     short: Vec<Vec<u8>>,
+    /// Every one is there, whatever the pack changes: a save made with an earlier version of the pack may
+    /// have the number of a name that this one leaves as the game has it.
     saved: BTreeMap<usize, Vec<u8>>,
+    /// Those of them that this build puts the number of in the game.
+    saved_used: BTreeSet<usize>,
     long: Vec<Vec<u8>>,
     known: HashMap<Vec<u8>, usize>,
 }
 
 impl Elsewhere {
+    /// With the game's own texts of the strings a saved game may hold, by `Saved::place`.
+    pub fn new(saved: BTreeMap<usize, Vec<u8>>) -> Elsewhere {
+        Elsewhere { short: Vec::new(), saved, saved_used: BTreeSet::new(), long: Vec::new(), known: HashMap::new() }
+    }
+
     /// The bytes to put in a field that has room for `room`: the text, or what stands for it. None
     /// when the field is too small even for that, or no more texts can be numbered.
     pub fn fit(&mut self, text: Vec<u8>, room: usize) -> Option<Vec<u8>> {
@@ -256,12 +280,15 @@ impl Elsewhere {
     }
 
     /// The same for a string a saved game may hold, in a field with room for three bytes or more. The
-    /// text is there under its number even when it fits, as a save made with an earlier version of the pack
-    /// may have the number.
+    /// text is there under its number even when it fits.
     pub fn fit_saved(&mut self, string: Saved, text: Vec<u8>, room: usize) -> Vec<u8> {
         let place = string.place();
         self.saved.insert(place, text.clone());
-        if text.len() <= room { text } else { letters::pointer(letters::SHORT_POINTERS + place).to_vec() }
+        if text.len() <= room {
+            return text;
+        }
+        self.saved_used.insert(place);
+        letters::pointer(letters::SHORT_POINTERS + place).to_vec()
     }
 
     fn in_two_bytes(&mut self, text: Vec<u8>) -> Option<Vec<u8>> {
@@ -334,11 +361,14 @@ impl Elsewhere {
         Some(out)
     }
 
+    /// How many texts this build puts the number of in the game.
+    fn count(&self) -> usize {
+        let short = self.short.iter().filter(|text| !text.is_empty()).count();
+        short + self.saved_used.len() + self.long.len()
+    }
+
     pub fn texts(self) -> Vec<Vec<u8>> {
         let mut texts = self.short;
-        if self.saved.is_empty() && self.long.is_empty() {
-            return texts;
-        }
         texts.resize(letters::SHORT_POINTERS + SAVED_TEXTS, Vec::new());
         for (place, text) in self.saved {
             texts[letters::SHORT_POINTERS + place] = text;
@@ -369,40 +399,7 @@ fn in_font(char: char, looked_up: &HashMap<u16, usize>) -> bool {
     CODES.get(&char).is_some_and(|code| glyph_of(*code, looked_up).is_some())
 }
 
-/// The pen as the drawing loop moves it along a text: a tag may set the size of the characters after it,
-/// up to the end of the text or the next such tag.
-struct Pen<'a> {
-    letters: &'a Letters,
-    size: Cell<Size>,
-}
-
-impl Pen<'_> {
-    /// How far a character moves it, drawn as a narrow letter or as one of the game's own.
-    fn character(&self, char: char, narrow: bool) -> usize {
-        let size = self.size.get();
-        if narrow { self.letters.advance(char, size.width) } else { size.advance }
-    }
-
-    /// How far a tag moves it: the names filled in are taken to be of the game's own characters.
-    fn tag(&self, name: &str, value: Option<&str>) -> usize {
-        let mut size = self.size.get();
-        if let Some(number) = value.and_then(|value| usize::from_str_radix(value.trim(), 16).ok()) {
-            match name {
-                "WIDTH" | "32" => size.width = number,
-                "ADVANCE" | "34" => size.advance = number,
-                _ => {}
-            }
-        }
-        self.size.set(size);
-        tag_characters(name) * size.advance
-    }
-}
-
 impl Encoder<'_> {
-    fn pen(&self, size: Size) -> Pen<'_> {
-        Pen { letters: &self.letters, size: Cell::new(size) }
-    }
-
     fn decoded(&self, data: &[u8]) -> String {
         decode(data, Breaks::Byte, self.looked_up)
     }
@@ -419,23 +416,25 @@ impl Encoder<'_> {
         })
     }
 
+    /// How far a character moves the pen, drawn as a narrow letter or as one of the game's own.
+    fn advance(&self, char: char, narrow: bool, size: Size) -> usize {
+        if narrow { self.letters.advance(char, size.width) } else { size.advance }
+    }
+
     /// `text` with its lines broken at spaces to fit `limit` pixels.
     fn wrapped(&self, text: &str, size: Size, limit: usize) -> Result<String> {
         let narrow = letters::narrow_in(text, &|char| in_font(char, self.looked_up));
-        // Each character and tag is measured once, in the order of the text.
-        let pen = self.pen(size);
-        let advance = |char: char| Ok(pen.character(char, narrow(char)));
-        wrap_lines_within(text, &advance, limit, &|tag, value| pen.tag(tag, value), &[])
+        let advance = |char: char| Ok(self.advance(char, narrow(char), size));
+        wrap_lines_within(text, &advance, limit, &|tag, _| tag_characters(tag) * size.advance, &[])
     }
 
     /// How wide the widest line of `text` is.
     fn width(&self, text: &str, size: Size) -> usize {
         let narrow = letters::narrow_in(text, &|char| in_font(char, self.looked_up));
-        let pen = self.pen(size);
         let of_line = |line: &str| {
             let step = |token: &Token| match token {
-                Token::Char(char) => pen.character(*char, narrow(*char)),
-                Token::Tag { name, value, .. } => pen.tag(name, *value),
+                Token::Char(char) => self.advance(*char, narrow(*char), size),
+                Token::Tag { name, .. } => tag_characters(name) * size.advance,
             };
             tokens(line).iter().map(step).sum::<usize>()
         };
@@ -452,6 +451,7 @@ impl Encoder<'_> {
         wrap: bool,
         what: &str,
     ) -> std::result::Result<String, String> {
+        one_size(text)?;
         let text =
             if wrap { self.wrapped(text, size, limit).map_err(|error| error.to_string())? } else { text.to_string() };
         let lines = text.split('\n').count();
@@ -468,6 +468,40 @@ impl Encoder<'_> {
         }
         Ok(text)
     }
+}
+
+/// Refuse the tags that set the size of what follows them in text that is fitted to a box: the game's own
+/// has none there, and it draws some of these texts in parts, so where one would end is not known.
+fn one_size(text: &str) -> std::result::Result<(), String> {
+    let sets_size = |name: &str| {
+        let code = u8::from_str_radix(name, 16).ok();
+        NAMED_CODES.iter().any(|(own, known)| SIZE_CODES.contains(own) && (*known == name || code == Some(*own)))
+    };
+    match tokens(text).iter().find(|token| sets_size(token.name())) {
+        Some(tag) => {
+            Err(format!("has {}, and lines are fitted to the size the game draws them in: take it out", tag.text()))
+        }
+        None => Ok(()),
+    }
+}
+
+/// What is wrong with a tag of a string, `own` being the game's text of it.
+///
+/// The script has no byte alone, and a build cannot tell what one does: it may end a line, or start a code
+/// that takes the character after it for its value. A value of zero is the byte that ends a string wherever
+/// the game copies one; only the strings that have such a tag themselves are known to be read past it.
+fn wrong_tag(text: &str, own: &str) -> Option<String> {
+    tokens(text).into_iter().find_map(|token| match token {
+        Token::Tag { raw, name, value: None } if name.len() == 2 && u8::from_str_radix(name, 16).is_ok() => {
+            Some(format!("has the tag {raw}, a byte alone, which none of the game's own text has: take it out"))
+        }
+        Token::Tag { raw, value: Some(value), .. }
+            if from_hex(value).is_some_and(|bytes| bytes.contains(&0)) && !own.contains(raw) =>
+        {
+            Some(format!("has {raw}, whose zero byte ends the string: take it out"))
+        }
+        _ => None,
+    })
 }
 
 /// How many of the game's own characters a tag is taken to draw.
@@ -722,6 +756,12 @@ pub fn build(disc: &Disc, texts: &Script, output: &Path, options: &BuildOptions)
     let mut changes: BTreeMap<String, Changes> = BTreeMap::new();
     let mut count = 0;
     for (section, number, text) in changes_by_place(&texts, own_text)? {
+        let own = strings.sections.get(&section).and_then(|(form, own)| Some((form, own.get(&number)?)));
+        let own = own.map(|(form, data)| decode_as(data, *form, &looked_up)).unwrap_or_default();
+        if let Some(why) = wrong_tag(&text, &own) {
+            refusals.add(&string_name(&section, number), why);
+            continue;
+        }
         changes.entry(section).or_default().insert(number, text);
         count += 1;
     }
@@ -757,13 +797,14 @@ pub fn build(disc: &Disc, texts: &Script, output: &Path, options: &BuildOptions)
     };
     let encoder = Encoder { letters: Letters::new(&used, sources, line)?, looked_up: &looked_up };
 
+    let units = unit_names(&lz_varint::decompress(&disc.read_from(DATA_LISTS, 0)?, 0)?.0);
     let mut work = Work {
         disc,
         encoder: &encoder,
         strings: &strings,
         wrap: options.wrap,
         refusals,
-        elsewhere: Elsewhere::default(),
+        elsewhere: Elsewhere::new(own_saved_names(&strings, &units)),
         files: Files::default(),
         program: Program { data: program_file(disc)?.to_vec() },
         cells: Vec::new(),
@@ -786,9 +827,8 @@ pub fn build(disc: &Disc, texts: &Script, output: &Path, options: &BuildOptions)
 
     // The program's new part.
     let base = overlays_end.next_multiple_of(0x100);
-    let texts = elsewhere.texts();
-    let kept = texts.iter().filter(|text| !text.is_empty()).count();
-    let added = letters::added(&encoder.letters, &texts, &QUOTES, base)?;
+    let kept = elsewhere.count();
+    let added = letters::added(&encoder.letters, &elsewhere.texts(), &QUOTES, base)?;
     for (address, bytes) in &added.patches {
         program.put(*address, bytes);
     }
@@ -826,6 +866,7 @@ fn without_withdrawn(
     refusals: &mut Refusals,
 ) -> Script {
     let mut texts = texts.clone();
+    let library = texts.get(HEROES_SECTION).cloned().unwrap_or_default();
     let Some(strings) = texts.get_mut(PROGRAM_SECTION) else { return texts };
     let withdrawn: Vec<u32> = strings.keys().copied().filter(|number| is_working(*number)).collect();
     for number in withdrawn {
@@ -835,14 +876,19 @@ fn without_withdrawn(
             continue;
         }
         let name = string_name(PROGRAM_SECTION, number);
-        match SAME_STRINGS.iter().find(|(_, copies)| copies.contains(&number)) {
-            Some((first, _)) if strings.get(first) == Some(&text) => {}
+        // The string it is a copy of, and the pack's text of that one.
+        let hero = HEROES.iter().find(|(_, copy, _)| *copy == number);
+        let same = SAME_STRINGS.iter().find(|(_, copies)| copies.contains(&number));
+        let first = match (hero, same) {
+            (Some((hero, _, _)), _) => Some((string_name(HEROES_SECTION, *hero), library.get(hero))),
+            (None, Some((first, _))) => Some((string_name(PROGRAM_SECTION, *first), strings.get(first))),
+            (None, None) => None,
+        };
+        match first {
+            Some((_, Some(first))) if *first == text => {}
             Some((first, _)) => refusals.add(
                 &name,
-                format!(
-                    "is a copy of {}, whose text a build gives to all of them: take it out of the pack",
-                    string_name(PROGRAM_SECTION, *first)
-                ),
+                format!("is a copy of {first}, whose text a build gives to all of them: take it out of the pack"),
             ),
             None => refusals.add(&name, "is not for a translation, as the game works with it: take it out of the pack"),
         }
@@ -1099,6 +1145,8 @@ impl Work<'_> {
         text: &str,
         place: &DialogueBox,
     ) -> std::result::Result<String, String> {
+        // The speaker's name too, which is not fitted.
+        one_size(text)?;
         let own = decode(self.own(section, number), Breaks::Byte, self.encoder.looked_up);
         let own_lines = own.split('\n').count();
         let lines = text.split('\n').count();
@@ -1600,7 +1648,7 @@ impl Work<'_> {
                     }
                 };
                 let Some(data) = self.encoded(&name, &text, Breaks::Byte) else { continue };
-                if *section == "library-characters"
+                if *section == HEROES_SECTION
                     && let Some((_, copy, room)) = HEROES.iter().find(|(hero, _, _)| hero == number)
                 {
                     match data.len() <= *room {
