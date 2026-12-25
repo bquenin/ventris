@@ -1,9 +1,8 @@
 //! Super Robot Wars Z (PlayStation 2, 2008), released in Japan as Super Robot Taisen Z.
 //!
-//! What is known so far covers the game's text as far as it can be read without running the game:
-//! where each body of it is, how it is compressed and encoded, how to write it out and read it back
-//! without loss, and the font. Nothing can be put back yet: every kind of text here is
-//! extract-only.
+//! This says where each body of the game's text is, how it is compressed, encoded and drawn, and how a
+//! script is written out and read back without loss. `insert` puts a translation in, and `letters` is
+//! the code that has the game draw narrow letters, which it has none of.
 //!
 //! The disc holds no single archive. The program the console starts, `SLPS_258.87`, finds its files
 //! through `VMAP.DAT` (a list of names, first sectors and sector counts that matches the ISO 9660
@@ -136,18 +135,30 @@
 //! the chunk's place among the block's `rawt` chunks. The names of the maps are `MAP/MAPNAME.BIN`,
 //! 195 fields of 256 bytes, section `places`, by field.
 //!
-//! Not covered yet: the names of the squads and units on a stage's map (records the stage's code
-//! points at, with a name's address at +0x1C); a few dozen messages of the stages that other
-//! records point at (a weapon added, points gained); the fixed-width name fields of the data lists'
-//! pilot records; the names in the attract demos (`BTL/OP0-2.BIN`); the kanji the name-entry screen
-//! offers (block 3 of `NISVDATA.BIN`); the strings of the battle segments that no record points at;
-//! and text drawn as pictures. Found later, each will be added where it is without renumbering what
-//! is here.
+//! A stage's code also points at the names of the squads on its map (records with a name's address at
+//! +0x1C, records of the squads that come later, and records of squads the game makes up): the same
+//! names come back in many stages, so section `map-squads` has each once. The names of the terrain are
+//! in the maps' models, `MAP/MAPMODEL.BIN`, and section `terrain` has each once. The names the data
+//! lists' pilot records keep in fields are section `pilots`, by record times ten plus the field. The
+//! messages the program puts a value into are section `messages`, by offset like `program`.
+//!
+//! The program keeps a few texts in no string: its code makes them, two characters in each pair of
+//! instructions (`MADE_IN_CODE`). It changes some strings where they are, by the places of their
+//! bytes: digits it counts on from, rows of marks it blanks (`COUNTED_STRINGS`, `SPIRIT_MARKS`,
+//! `RATED_ROWS`, `TERRAIN_MARKS`, `NUMBER_AND_TERRAIN`).
+//!
+//! Not in the script: the names in the attract demos (`BTL/OP0-2.BIN`), the kanji the name-entry
+//! screen offers (block 3 of `NISVDATA.BIN`), the strings of the battle segments that no record points
+//! at, and text drawn as pictures: the titles of windows, the library's menu, the banners of a phase.
+
+mod insert;
+mod letters;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::Path;
 use std::sync::{Arc, LazyLock};
 
-use crate::adapter::{Adapter, CatalogueEntry, Refused, Release, TextKind};
+use crate::adapter::{Adapter, BuildOptions, Built, CatalogueEntry, Refused, Release, TextKind};
 use crate::codecs::lz_varint;
 use crate::error::{Error, Result, text_error};
 use crate::platform::{Image, Platform};
@@ -173,10 +184,84 @@ const PROGRAM_END: u32 = 0x44_BC80;
 /// The compiler puts every string on a multiple of this.
 const PROGRAM_ALIGNMENT: u32 = 8;
 /// The codes the program's own strings use, each with one byte after it.
-const PROGRAM_CODES: [u8; 5] = [0x31, 0x32, 0x33, 0x34, 0x35];
-/// The letters of the name-entry screen, one string of the program, which is left out: a translation
-/// does not change how a name is entered.
-const NAME_ENTRY_LETTERS: usize = 0x32_8730;
+const PROGRAM_CODES: [u8; 5] = [COLOUR, 0x32, 0x33, 0x34, 0x35];
+/// The one that sets a colour, by its number.
+const COLOUR: u8 = 0x31;
+/// Strings of the program that are not for a translation, by their offsets in its file, and are left
+/// out of the script: the letters of the name-entry screen, and strings the game looks for in others
+/// or copies characters from.
+const WORKING_STRINGS: [u32; 24] = [
+    0x32_8730, // the name-entry screen's letters
+    3247200,   // digits it writes numbers over, and the nine it looks for to put them there
+    3247208,
+    3388464,
+    3364944, // the glyphs it keeps in memory for good
+    3398440, // the quotes that end a speaker's name in the log of what was said
+    3398448,
+    3400160, // the marks of a glossary link, twice
+    3400176,
+    3400296,
+    3400304,
+    3400224, // the underlines drawn below a link
+    3428624, // blanks it writes marks over
+    3312592, // digits and letters it counts on from: page numbers, ranks
+    3312600,
+    3431960,
+    3431968,
+    3431976,
+    3347728,
+    3347816,
+    3436896,
+    3438384,
+    HEROES[0].1, // the heroes' names in the library
+    HEROES[1].1,
+];
+/// Strings of one character that the program's code copies as two bytes, one after the other: what a
+/// unit moves in (air, land and water).
+const TWO_BYTE_STRINGS: [u32; 3] = [3341000, 3341008, 3341016];
+/// Strings with digits the program adds a number to where they are, by the places of their bytes.
+const COUNTED_STRINGS: [(u32, &[usize]); 3] = [(3417880, &[4, 8]), (3417920, &[0, 4]), (3432096, &[0])];
+/// Strings that are a row of marks, one for each spirit command. The program blanks the marks of those
+/// a pilot lacks, two bytes each, and draws the row over another that has them all.
+const SPIRIT_MARKS: [u32; 6] = [3424176, 3424224, 3424272, 3424320, 3424368, 3424416];
+/// The row of what a pilot or unit can fight in, `空　陸　海　宇`, each time the program has it: it draws how
+/// good each is over the blank after its mark.
+const RATED_ROWS: [u32; 11] =
+    [3398112, 3408008, 3408376, 3408760, 3409112, 3409464, 3411712, 3413320, 3429096, 3429976, 3439032];
+/// The strings the program draws a picture over the last blanks of.
+const OVER_BLANKS: [u32; 4] = [3429568, 3429600, 3429632, 3429664];
+/// The ratings, each a string of its own, one after another in the program's tables.
+const RATINGS: [&str; 8] = ["Ｓ", "Ａ", "Ｂ", "Ｃ", "Ｄ", "Ｅ", "Ｘ", "−"];
+/// A row of three marks, for air, land and water, that the program writes `TWO_BYTE_STRINGS` over.
+const TERRAIN_MARKS: u32 = 3426352;
+/// A unit's number and terrain, `【　　／一一一】`: the program writes the number over the two blanks,
+/// and ends the string after the character that follows them.
+const NUMBER_AND_TERRAIN: u32 = 3426320;
+/// Texts the program has no string of: its code makes them, each character the number in one of its
+/// instructions. Each has the offsets of these in the program's file, and is numbered by the first.
+const MADE_IN_CODE: [&[u32]; 9] = [
+    &[0x28_AE84, 0x28_AE80, 0x28_AE8C],
+    &[0x28_AEA4, 0x28_AEA0, 0x28_AEAC],
+    &[0x29_1B00, 0x29_1AF8, 0x29_1B0C, 0x29_1B08, 0x29_1B1C, 0x29_1B18, 0x29_1B30, 0x29_1B28],
+    &[0x29_1B54, 0x29_1B50, 0x29_1B60, 0x29_1B58, 0x29_1B70, 0x29_1B68, 0x29_1B80, 0x29_1B78],
+    &[0x29_1BBC, 0x29_1BB4, 0x29_1BB8],
+    &[0x29_1CF4, 0x29_1CEC, 0x29_1CF8, 0x29_1CF0, 0x29_1B0C, 0x29_1B08],
+    &[0x29_1D14, 0x29_1D10, 0x29_1B0C, 0x29_1B08],
+    &[0x29_25AC, 0x29_25A4, 0x29_25BC, 0x29_25B8, 0x29_25C8, 0x29_25C0, 0x29_25D0],
+    &[0x29_25FC, 0x29_25F8, 0x29_2608, 0x29_2600, 0x29_2610],
+];
+/// The heroes' names in the library, which it shows as the player's own where it finds these in them:
+/// the string of `library-characters`, the program's copy of it, and the room for that.
+const HEROES: [(u32, u32, usize); 2] = [(4000, 3400448, 23), (3970, 3400472, 15)];
+/// Strings of the program that the game compares with one another: the first is in the script, and a
+/// build gives the others the same text. They are the names the heroes have until the player changes them.
+const SAME_STRINGS: [(u32, &[u32]); 5] = [
+    (3372800, &[3388480, 3416464, 3416632, 3416640, 3439048]),
+    (3372808, &[3388488, 3416472, 3416648, 3439056]),
+    (3372840, &[3388504, 3416496, 3416608, 3416616, 3439088]),
+    (3372848, &[3388512, 3416504, 3416624, 3439096]),
+    (3372824, &[3416368]),
+];
 
 /// A file that is a run of compressed blocks, and the table of where they start, in the program.
 struct Blocks {
@@ -184,17 +269,35 @@ struct Blocks {
     /// The table's address in memory: one 32-bit offset a block, and the file's size after them.
     table: u32,
     count: usize,
+    /// Where the program has the same table again, if it does; there, the file's size is not after it.
+    again: Option<u32>,
+    /// Where the program has the size each block expands to, 32 bits a block: the memory it asks
+    /// for before it expands one.
+    sizes: &'static [u32],
 }
 
-const FONT_FILE: Blocks = Blocks { file: "DATA/VT1.BIN", table: 0x3F_8680, count: 14 };
-const ROBOTS: Blocks = Blocks { file: "DATA/MTVZKNRT.BIN", table: 0x42_9910, count: 321 };
-const CHARACTERS: Blocks = Blocks { file: "DATA/MTVZKNPT.BIN", table: 0x42_8D90, count: 411 };
-const KEYWORDS: Blocks = Blocks { file: "DATA/MTVZKNKW.BIN", table: 0x42_9F00, count: 52 };
-const PROLOGUE: Blocks = Blocks { file: "DATA/MTV_PROS.BIN", table: 0x42_A020, count: 14 };
-const NISVDATA: Blocks = Blocks { file: "DATA/NISVDATA.BIN", table: 0x42_7410, count: 7 };
-const HSFC: Blocks = Blocks { file: "DATA/HSFC.BIN", table: 0x43_A3A0, count: 4 };
+const FONT_FILE: Blocks = Blocks { file: "DATA/VT1.BIN", table: 0x3F_8680, count: 14, again: None, sizes: &[] };
+const ROBOTS: Blocks =
+    Blocks { file: "DATA/MTVZKNRT.BIN", table: 0x42_9910, count: 321, again: None, sizes: &[0x42_9400] };
+const CHARACTERS: Blocks =
+    Blocks { file: "DATA/MTVZKNPT.BIN", table: 0x42_8D90, count: 411, again: None, sizes: &[0x42_8720] };
+const KEYWORDS: Blocks =
+    Blocks { file: "DATA/MTVZKNKW.BIN", table: 0x42_9F00, count: 52, again: None, sizes: &[0x42_9E20] };
+const PROLOGUE: Blocks =
+    Blocks { file: "DATA/MTV_PROS.BIN", table: 0x42_A020, count: 14, again: None, sizes: &[0x42_9FE0] };
+const NISVDATA: Blocks =
+    Blocks { file: "DATA/NISVDATA.BIN", table: 0x42_7410, count: 7, again: None, sizes: &[0x42_7430] };
+const HSFC: Blocks = Blocks {
+    file: "DATA/HSFC.BIN",
+    table: 0x43_A3A0,
+    count: 4,
+    again: Some(0x44_5C20),
+    sizes: &[0x43_A3C0, 0x44_5C40],
+};
+const MAP_MODELS: Blocks =
+    Blocks { file: "MAP/MAPMODEL.BIN", table: 0x3F_9050, count: 196, again: None, sizes: &[0x3F_8D30] };
 /// The tables the program holds, for the record.
-pub const PROGRAM_TABLES: [(&str, u32); 7] = [
+pub const PROGRAM_TABLES: [(&str, u32); 8] = [
     (FONT_FILE.file, FONT_FILE.table),
     (ROBOTS.file, ROBOTS.table),
     (CHARACTERS.file, CHARACTERS.table),
@@ -202,6 +305,7 @@ pub const PROGRAM_TABLES: [(&str, u32); 7] = [
     (PROLOGUE.file, PROLOGUE.table),
     (NISVDATA.file, NISVDATA.table),
     (HSFC.file, HSFC.table),
+    (MAP_MODELS.file, MAP_MODELS.table),
 ];
 
 // --- the stages
@@ -236,14 +340,44 @@ const MOST_CHOICES: u32 = 9;
 const MOST_LINKS: u32 = 16;
 /// A glossary entry: the term, its series, and two descriptions.
 const GLOSSARY_FIELDS: usize = 4;
+/// The first of its descriptions.
+const GLOSSARY_DESCRIPTIONS: usize = 2;
 /// Where a stage's code stores the addresses of its conditions of victory, defeat and SR point, and
 /// of what follows them.
 const CONDITION_SLOTS: [u32; 4] = [0x59_52B0, 0x59_52B8, 0x59_52C0, 0x59_52C8];
+/// Where the name's address is in the record of a squad on the map.
+const MAP_SQUAD_NAME: usize = 0x1C;
+/// Where a stage's code stores the address of the squads that come onto the map, and their records:
+/// a number for the side they are on, a name, and where they appear.
+const SPAWN_SLOT: u32 = 0x59_5260;
+const SPAWN_RECORD: usize = 29;
+const SPAWN_NAME: std::ops::Range<usize> = 1..24;
+const MOST_FORCES: u8 = 0x40;
+/// The record of a squad the game makes up itself: a number, its place, a name, the six pilots and
+/// units in it, and two zero bytes.
+const MADE_UP_RECORD: usize = 52;
+const MADE_UP_NAME: std::ops::Range<usize> = 5..38;
+const MADE_UP_MEMBERS: usize = 12;
+/// Where a stage's code stores the address of its market, and the market's advertisement: a field,
+/// and what is before it.
+const MARKET_SLOT: u32 = 0x59_5270;
+const MARKET_ADVERT: usize = 452;
+const ADVERT_FIELD: usize = 140;
+const BEFORE_ADVERT: [u8; 12] = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0];
+const SHORTEST_ADVERT: usize = 10;
+/// The compiler puts every string of an overlay on a multiple of this.
+const OVERLAY_ALIGNMENT: usize = 8;
 /// The intermission's overlay: its summaries of the stages and its button hints, two lists of
 /// addresses ending with a zero, whose addresses its code builds (at 0x1AE0 and 0x1574).
 const FLOW: &str = "flow";
 const FLOW_SUMMARIES: usize = 0x1_0DC0;
 const FLOW_HINTS: usize = 0x1_1E98;
+/// What the scenario chart writes around a stage's number and its name, and the bytes there are for each:
+/// the text before the number and two digits the game writes over, the text after it, and the two quotes.
+const CHART_TITLE: [(u32, usize); 4] = [(CHART_NUMBER, 6), (128_928, 7), (73_408, 7), (128_936, 7)];
+const CHART_NUMBER: u32 = 73_392;
+/// The digits of the number, which the game adds the stage's own to.
+const CHART_DIGITS: &str = "００";
 const INFO: &str = "-info";
 
 // --- the battle lines
@@ -261,6 +395,13 @@ const DATA_LISTS: &str = "DATA/COMPDATA.BN";
 const DATA_LISTS_BASE: u32 = 0x6D_6800;
 /// Where the strings start, after the tables.
 const DATA_LISTS_STRINGS: usize = 0x6_1680;
+/// The records of the pilots, and the three names in each: what it is called in the lists, its
+/// family name, and its given name or what others call it.
+const PILOTS: std::ops::Range<usize> = 0x2160..0x2_A2E0;
+const PILOT_RECORD: usize = 0xB0;
+const PILOT_NAMES: [std::ops::Range<usize>; 3] = [2..23, 23..46, 46..69];
+/// A pilot's name is numbered by its record times this, plus its place in the record.
+const PILOT_STRIDE: u32 = 10;
 
 // --- the library
 
@@ -310,6 +451,10 @@ pub const LIBRARY_FIELDS: [(&str, &[LibraryField]); 3] = [
     ),
 ];
 
+/// The files of the library, in the order of `LIBRARY_FIELDS`, and the names their blocks are kept under.
+const LIBRARY_FILES: [(&Blocks, &str); 3] =
+    [(&ROBOTS, "srwz-ps2: robots"), (&CHARACTERS, "srwz-ps2: characters"), (&KEYWORDS, "srwz-ps2: keywords")];
+
 // --- help, summaries, credits, prologue, places
 
 const SQUAD_BLOCK: usize = 4;
@@ -317,6 +462,8 @@ const SR_POINT_BLOCK: usize = 5;
 const TUTORIAL_BLOCK: usize = 6;
 const SQUAD_RECORD: usize = 0x11E;
 const SQUAD_NAME: std::ops::Range<usize> = 2..0x1E;
+/// The manual's index is the first of the tutorial's entries: tables, then its strings from here.
+const INDEX_STRINGS: usize = 0x126;
 /// A help item's header, before its string.
 const HELP_ITEM_HEADER: usize = 8;
 const SUMMARY_BLOCK: usize = 0;
@@ -326,14 +473,27 @@ const CREDITS_BLOCK: usize = 2;
 const CREDITS_TABLE: usize = 4;
 const CREDITS_TEXT: usize = 6;
 const PROLOGUE_TAG: &[u8] = b"rawt";
+/// The head of a block's scenes, which ends with the size of all that follows it.
+const PROLOGUE_HEAD: usize = 0x1C;
+const PROLOGUE_SIZE_FIELD: usize = 0x18;
 /// A prologue string is numbered by its block times this, plus its place among the block's.
 const PROLOGUE_STRIDE: u32 = 10;
 const PLACES: &str = "MAP/MAPNAME.BIN";
 const PLACE_FIELD: usize = 0x100;
+/// Which entry of a map's model has the names of its terrain, in records that start with one, and
+/// how much of a block holds the start of it all.
+const TERRAIN_ENTRY: usize = 1;
+const TERRAIN_RECORD: usize = 28;
+const TERRAIN_NAME: usize = 24;
+const TERRAIN_START: usize = 0x4000;
+/// The name of what the makers left unnamed: "dummy".
+const UNNAMED: &[u8] = b"\x83\x5F\x83\x7E\x81\x5B";
 
 // --- the font
 
 const FONT_SEGMENT: usize = 2;
+/// Codes that are no character, whose glyphs are empty.
+const FREE_CODES: [std::ops::RangeInclusive<u16>; 3] = [0x81AE..=0x81B7, 0x81C0..=0x81C7, 0x81CF..=0x81D9];
 pub const GLYPH_SIZE: usize = 24;
 pub const GLYPH_BYTES: usize = 288;
 pub const GLYPH_COUNT: usize = 4480;
@@ -358,6 +518,10 @@ const SR_POINT_SECTION: &str = "srpoint";
 const TUTORIAL_SECTION: &str = "tutorial";
 const DATA_LISTS_SECTION: &str = "compdata";
 const PROGRAM_SECTION: &str = "program";
+const MESSAGES_SECTION: &str = "messages";
+const PILOTS_SECTION: &str = "pilots";
+const TERRAIN_SECTION: &str = "terrain";
+const MAP_SQUADS_SECTION: &str = "map-squads";
 
 fn image_error<T>(message: impl Into<String>) -> Result<T> {
     Err(Error::Image(message.into()))
@@ -375,6 +539,18 @@ fn half(data: &[u8], at: usize) -> Option<u16> {
 fn zero_ended(data: &[u8], at: usize) -> Option<&[u8]> {
     let rest = data.get(at..)?;
     Some(&rest[..rest.iter().position(|byte| *byte == 0)?])
+}
+
+/// The same for a string of the program, which may set the first of its colours: the zero after the
+/// colour's code does not end it.
+fn program_text<'a>(program: &'a [u8], at: usize, looked_up: &HashMap<u16, usize>) -> Option<&'a [u8]> {
+    let text = zero_ended(program, at)?;
+    if text.last() != Some(&COLOUR) || at + text.len() + 1 >= program.len() {
+        return Some(text);
+    }
+    let rest = zero_ended(program, at + text.len() + 1)?;
+    let whole = &program[at..at + text.len() + 1 + rest.len()];
+    Some(if reads_as_text(whole, &PROGRAM_CODES, looked_up) { whole } else { text })
 }
 
 /// What precedes a zero byte in `field`, or the whole field when it has none.
@@ -612,6 +788,13 @@ fn bracketed(data: &[u8]) -> Option<usize> {
     (digits > 0 && rest.get(digits) == Some(&close)).then(|| data.len() - rest.len() + digits + 1)
 }
 
+/// The length of a value a message fills in, `%s` or `%2d`, at the start of `data`, if one is there.
+fn filled_in(data: &[u8]) -> Option<usize> {
+    let rest = data.strip_prefix(b"%")?;
+    let digits = rest.iter().take_while(|byte| byte.is_ascii_digit()).count();
+    matches!(rest.get(digits), Some(b's' | b'd')).then_some(digits + 2)
+}
+
 /// One piece of a string as the game stores it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Piece<'a> {
@@ -622,6 +805,21 @@ enum Piece<'a> {
     /// A code of the drawing loop with its bytes, or a byte that is not part of anything.
     Byte(u8, &'a [u8]),
     Bracketed(&'a [u8]),
+    /// A value a message fills in, `%s` or `%2d`.
+    Value(&'a [u8]),
+}
+
+impl Piece<'_> {
+    /// What the piece is in a string whose line breaks are single bytes.
+    fn to_bytes(self) -> Vec<u8> {
+        match self {
+            Piece::Code(code) => code.to_be_bytes().to_vec(),
+            Piece::Line => vec![LINE],
+            Piece::Fill(letter) => vec![FILL_MARK, letter],
+            Piece::Byte(byte, bytes) => [&[byte], bytes].concat(),
+            Piece::Bracketed(bytes) | Piece::Value(bytes) => bytes.to_vec(),
+        }
+    }
 }
 
 /// A string split into its pieces.
@@ -641,6 +839,8 @@ fn pieces(data: &[u8], breaks: Breaks) -> Vec<Piece<'_>> {
             (Piece::Fill(rest[1]), 2)
         } else if let Some(length) = bracketed(rest) {
             (Piece::Bracketed(&rest[..length]), length)
+        } else if let Some(length) = filled_in(rest) {
+            (Piece::Value(&rest[..length]), length)
         } else if (FIRST_CODE..=LAST_CODE).contains(&byte) && rest.len() > code_bytes(byte) {
             (Piece::Byte(byte, &rest[1..=code_bytes(byte)]), 1 + code_bytes(byte))
         } else {
@@ -660,7 +860,7 @@ fn reads_as_text(data: &[u8], codes: &[u8], looked_up: &HashMap<u16, usize>) -> 
         Piece::Code(code) => glyph_of(*code, looked_up).is_some(),
         Piece::Line | Piece::Fill(_) => true,
         Piece::Byte(byte, bytes) => codes.contains(byte) && bytes.len() == code_bytes(*byte),
-        Piece::Bracketed(_) => false,
+        Piece::Bracketed(_) | Piece::Value(_) => false,
     };
     pieces.iter().all(fits) && pieces.iter().any(|piece| matches!(piece, Piece::Code(_)))
 }
@@ -687,7 +887,9 @@ pub fn decode(data: &[u8], breaks: Breaks, looked_up: &HashMap<u16, usize>) -> S
             }
             Piece::Byte(byte, []) => out.push_str(&format!("{{{byte:02X}}}")),
             Piece::Byte(byte, bytes) => out.push_str(&format!("{{{}:{}}}", code_name(byte), crate::text::hex(bytes))),
-            Piece::Bracketed(bytes) => out.push_str(&format!("{{{}}}", String::from_utf8_lossy(bytes))),
+            Piece::Bracketed(bytes) | Piece::Value(bytes) => {
+                out.push_str(&format!("{{{}}}", String::from_utf8_lossy(bytes)))
+            }
         }
     }
     out
@@ -699,6 +901,10 @@ fn encode_tag(raw: &str, name: &str, value: Option<&str>) -> Result<Vec<u8>> {
     if name.starts_with(['<', '[']) {
         let bytes = name.as_bytes();
         return if value.is_none() && bracketed(bytes) == Some(bytes.len()) { Ok(bytes.to_vec()) } else { unknown() };
+    }
+    if name.starts_with('%') {
+        let bytes = name.as_bytes();
+        return if value.is_none() && filled_in(bytes) == Some(bytes.len()) { Ok(bytes.to_vec()) } else { unknown() };
     }
     if let Some((letter, _)) = FILLS.iter().find(|(_, known)| *known == name) {
         return if value.is_none() { Ok(vec![FILL_MARK, *letter]) } else { unknown() };
@@ -731,6 +937,13 @@ fn encode_tag(raw: &str, name: &str, value: Option<&str>) -> Result<Vec<u8>> {
 
 /// A string of a script file as the game stores it, without the zero byte that ends it.
 pub fn encode(text: &str, breaks: Breaks, looked_up: &HashMap<u16, usize>) -> Result<Vec<u8>> {
+    encode_with(text, breaks, |char| {
+        CODES.get(&char).filter(|code| glyph_of(**code, looked_up).is_some()).map(|code| code.to_be_bytes().to_vec())
+    })
+}
+
+/// The same, with `character` giving the bytes of each character, or None for one that cannot be drawn.
+fn encode_with(text: &str, breaks: Breaks, character: impl Fn(char) -> Option<Vec<u8>>) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     for token in tokens(text) {
         match token {
@@ -739,13 +952,10 @@ pub fn encode(text: &str, breaks: Breaks, looked_up: &HashMap<u16, usize>) -> Re
                 Breaks::Byte => out.push(LINE),
                 Breaks::Escaped => out.extend_from_slice(ESCAPED_LINE),
             },
-            Token::Char(char) => match CODES.get(&char).filter(|code| glyph_of(**code, looked_up).is_some()) {
-                Some(code) => out.extend(code.to_be_bytes()),
+            Token::Char(char) => match character(char) {
+                Some(bytes) => out.extend(bytes),
                 None => {
-                    return text_error(format!(
-                        "the game's font has no {}; a Latin letter or a digit is written full-width",
-                        quoted(char.encode_utf8(&mut [0; 4]))
-                    ));
+                    return text_error(format!("the game's font has no {}", quoted(char.encode_utf8(&mut [0; 4]))));
                 }
             },
         }
@@ -797,9 +1007,32 @@ pub fn overlays(disc: &Disc) -> Result<Arc<Vec<Overlay>>> {
     })
 }
 
-/// The strings of a stage's overlay: its lines and choices, and its captions, conditions and
-/// glossary entries, each under its offset in the overlay.
-pub fn stage_strings(overlay: &Overlay, looked_up: &HashMap<u16, usize>) -> (Numbered, Numbered) {
+/// What a string of a stage is, other than its lines, where the game's screen is known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Info {
+    Caption,
+    /// A condition of victory or defeat, and the condition of the SR point.
+    Condition,
+    Point,
+    /// A glossary entry's description.
+    Description,
+    /// What the scenario chart tells of a stage.
+    Synopsis,
+}
+
+/// The strings of a stage's overlay, each under its offset in it.
+#[derive(Default)]
+pub struct StageStrings {
+    /// Its lines and choices.
+    pub lines: Numbered,
+    /// Its captions, conditions, glossary entries and what else there is.
+    pub info: Numbered,
+    /// What some of those are.
+    kinds: HashMap<u32, Info>,
+}
+
+/// The strings of a stage's overlay.
+pub fn stage_strings(overlay: &Overlay, looked_up: &HashMap<u16, usize>) -> StageStrings {
     let image = &overlay.image;
     let inside = |address: u32| {
         address.checked_sub(STAGE_BASE).map(|offset| offset as usize).filter(|offset| *offset < image.len())
@@ -813,7 +1046,7 @@ pub fn stage_strings(overlay: &Overlay, looked_up: &HashMap<u16, usize>) -> (Num
         reads_as_text(text, &[0x3A, 0x3B, 0x3C, 0x3D], looked_up).then(|| (offset as u32, text.to_vec()))
     };
     let at = |offset: usize| word(image, offset).unwrap_or(0);
-    let (mut lines, mut info) = (Numbered::new(), Numbered::new());
+    let (mut lines, mut info, mut kinds) = (Numbered::new(), Numbered::new(), HashMap::new());
     let mut links = BTreeSet::new();
     let code_end = (at(OVERLAY_CODE_SIZE) as usize).next_multiple_of(RECORD_ALIGNMENT).max(OVERLAY_HEADER);
     for record in (code_end..image.len().saturating_sub(RECORD_SIZE - 1)).step_by(RECORD_ALIGNMENT) {
@@ -838,6 +1071,7 @@ pub fn stage_strings(overlay: &Overlay, looked_up: &HashMap<u16, usize>) -> (Num
             lines.insert(offset, text);
         } else if CAPTION_KINDS.contains(&kind) && after == 0 && link == 0 && second == 0 && third == 0 {
             info.insert(offset, text);
+            kinds.insert(offset, Info::Caption);
         }
     }
     // The glossary entries the lines link to.
@@ -848,7 +1082,9 @@ pub fn stage_strings(overlay: &Overlay, looked_up: &HashMap<u16, usize>) -> (Num
             let Some(entry) = inside(list).and_then(|list| inside(at(list + 4 * index))) else { continue };
             let fields: Option<Vec<(u32, Vec<u8>)>> =
                 (0..GLOSSARY_FIELDS).map(|field| text_at(at(entry + 4 * field))).collect();
-            info.extend(fields.unwrap_or_default());
+            let fields = fields.unwrap_or_default();
+            kinds.extend(fields.iter().skip(GLOSSARY_DESCRIPTIONS).map(|(offset, _)| (*offset, Info::Description)));
+            info.extend(fields);
         }
     }
     // The conditions, from what the stage's code stores.
@@ -856,17 +1092,128 @@ pub fn stage_strings(overlay: &Overlay, looked_up: &HashMap<u16, usize>) -> (Num
     let slots: Option<Vec<usize>> =
         CONDITION_SLOTS.iter().map(|slot| stored.get(slot).copied().and_then(inside)).collect();
     if let Some(slots) = slots {
-        for pair in slots.windows(2) {
+        for (pair, kind) in slots.windows(2).zip([Info::Condition, Info::Condition, Info::Point]) {
             let mut place = pair[0];
             while place < pair[1] && at(place) != 0 {
-                info.extend(text_at(at(place)));
+                if let Some((offset, text)) = text_at(at(place)) {
+                    info.insert(offset, text);
+                    kinds.insert(offset, kind);
+                }
                 place += 4;
             }
         }
     }
+    // What else the overlay's data points at, and its market's advertisements.
+    let squads = pointed_squads(overlay);
+    for place in (code_end..image.len().saturating_sub(3)).step_by(4) {
+        if at(place) as usize % OVERLAY_ALIGNMENT == STAGE_BASE as usize % OVERLAY_ALIGNMENT {
+            info.extend(text_at(at(place)).filter(|(offset, _)| !squads.contains(offset)));
+        }
+    }
+    info.extend(adverts(overlay, looked_up).into_iter().map(|(at, size)| (at as u32, image[at..at + size].to_vec())));
     // What is a line is not also something else.
     info.retain(|offset, _| !lines.contains_key(offset));
-    (lines, info)
+    StageStrings { lines, info, kinds }
+}
+
+/// A field of a record that is a name and zero bytes to its end: the name, which may be empty.
+fn name_field<'a>(field: &'a [u8], looked_up: &HashMap<u16, usize>) -> Option<&'a [u8]> {
+    let name = field_text(field);
+    let filled = name.len() < field.len() && field[name.len()..].iter().all(|byte| *byte == 0);
+    (filled && (name.is_empty() || reads_as_text(name, &[], looked_up))).then_some(name)
+}
+
+/// The names of the squads on a stage's map that are pointed at, by their offsets in its overlay.
+fn pointed_squads(overlay: &Overlay) -> BTreeSet<u32> {
+    let at = |offset: usize| word(&overlay.image, offset).unwrap_or(0);
+    (OVERLAY_HEADER..overlay.image.len().saturating_sub(MAP_SQUAD_NAME + 3))
+        .step_by(4)
+        .filter(|record| at(*record) >> 16 == 0xFF && at(*record + 4) == u32::MAX)
+        .filter_map(|record| at(record + MAP_SQUAD_NAME).checked_sub(STAGE_BASE))
+        .collect()
+}
+
+/// Where the other squads of a stage's map have their names, in fields of their records: those that
+/// come onto the map, in the table the stage's code stores the address of, and those the game makes
+/// up itself, in lists that a word of the overlay points at and that end with a record of no squad.
+fn squad_fields(overlay: &Overlay, looked_up: &HashMap<u16, usize>) -> BTreeSet<(usize, usize)> {
+    let image = &overlay.image;
+    let inside = |address: u32| address.checked_sub(STAGE_BASE).map(|at| at as usize).filter(|at| *at < image.len());
+    let mut found = BTreeSet::new();
+    let code_end = word(image, OVERLAY_CODE_SIZE).unwrap_or(0) as usize;
+    let mut at = stores(image, code_end).get(&SPAWN_SLOT).copied().and_then(inside).unwrap_or(image.len());
+    while let Some(record) = image.get(at..at + SPAWN_RECORD) {
+        let Some(name) = name_field(&record[SPAWN_NAME], looked_up).filter(|_| record[0] < MOST_FORCES) else { break };
+        if name.is_empty() {
+            break;
+        }
+        found.insert((at + SPAWN_NAME.start, name.len()));
+        at += SPAWN_RECORD;
+    }
+    let lists: BTreeSet<usize> =
+        image.as_chunks::<4>().0.iter().filter_map(|at| inside(u32::from_le_bytes(*at))).collect();
+    for list in lists.into_iter().filter(|list| *list >= OVERLAY_HEADER && list % 4 == 0) {
+        found.extend(made_up_squads(image, list, looked_up).unwrap_or_default());
+    }
+    found
+}
+
+/// The names in a list of squads the game makes up itself, if there is one at `at`.
+fn made_up_squads(image: &[u8], mut at: usize, looked_up: &HashMap<u16, usize>) -> Option<Vec<(usize, usize)>> {
+    let mut found = Vec::new();
+    loop {
+        let record = image.get(at..at + MADE_UP_RECORD)?;
+        let name = name_field(&record[MADE_UP_NAME], looked_up)?;
+        let (members, end) = record[MADE_UP_NAME.end..].split_at(MADE_UP_MEMBERS);
+        if end != [0, 0] {
+            return None;
+        }
+        if record[MADE_UP_NAME.start - 1] == u8::MAX {
+            return (name.is_empty() && members.iter().all(|byte| *byte == u8::MAX)).then_some(found);
+        }
+        if name.is_empty() {
+            return None;
+        }
+        found.push((at + MADE_UP_NAME.start, name.len()));
+        at += MADE_UP_RECORD;
+    }
+}
+
+/// The names of the squads on the stages' maps, each once, in the order the stages have them.
+fn map_squads(disc: &Disc, looked_up: &HashMap<u16, usize>) -> Result<Vec<Vec<u8>>> {
+    let mut found = Vec::new();
+    let mut known = BTreeSet::new();
+    for overlay in overlays(disc)?.iter() {
+        let StageStrings { lines, info, .. } = stage_strings(overlay, looked_up);
+        let pointed = pointed_squads(overlay)
+            .into_iter()
+            .filter(|offset| !lines.contains_key(offset) && !info.contains_key(offset));
+        let pointed =
+            pointed.filter_map(|offset| Some((offset as usize, zero_ended(&overlay.image, offset as usize)?.len())));
+        let places: BTreeSet<(usize, usize)> = pointed.chain(squad_fields(overlay, looked_up)).collect();
+        for (start, length) in places {
+            let name = &overlay.image[start..start + length];
+            if name != UNNAMED && reads_as_text(name, &[], looked_up) && known.insert(name.to_vec()) {
+                found.push(name.to_vec());
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Where the advertisements of a stage's market are in its overlay.
+fn adverts(overlay: &Overlay, looked_up: &HashMap<u16, usize>) -> Vec<(usize, usize)> {
+    let image = &overlay.image;
+    let code_end = word(image, OVERLAY_CODE_SIZE).unwrap_or(0) as usize;
+    let market = stores(image, code_end).get(&MARKET_SLOT).and_then(|address| address.checked_sub(STAGE_BASE));
+    let mut starts: BTreeSet<usize> = market.map(|market| market as usize + MARKET_ADVERT).into_iter().collect();
+    // Some stages have two markets, and choose one.
+    starts.extend((OVERLAY_HEADER..image.len()).step_by(4).filter(|at| image[..*at].ends_with(&BEFORE_ADVERT)));
+    let text = |start: usize| {
+        let field = image.get(start..start + ADVERT_FIELD)?;
+        name_field(field, looked_up).filter(|text| text.len() >= SHORTEST_ADVERT).map(|text| (start, text.len()))
+    };
+    starts.into_iter().filter_map(text).collect()
 }
 
 /// What the code of an overlay stores, where its address is built with `lui` and `addiu`: the
@@ -903,10 +1250,11 @@ const ADDIU: u32 = 0x09;
 const ORI: u32 = 0x0D;
 const RETURN: u32 = 0x03E0_0008;
 
-/// The intermission's summaries and button hints: two lists of addresses ending with a zero.
-fn flow_info(overlay: &Overlay, looked_up: &HashMap<u16, usize>) -> Numbered {
+/// The synopses and the button hints of the scenario chart, which are two lists of addresses ending
+/// with a zero, and what it writes around a stage's number and name.
+fn flow_info(overlay: &Overlay, looked_up: &HashMap<u16, usize>) -> (Numbered, HashMap<u32, Info>) {
     let image = &overlay.image;
-    let mut found = Numbered::new();
+    let (mut found, mut kinds) = (Numbered::new(), HashMap::new());
     for start in [FLOW_SUMMARIES, FLOW_HINTS] {
         let mut place = start;
         while let Some(address) = word(image, place).filter(|address| *address != 0) {
@@ -916,17 +1264,24 @@ fn flow_info(overlay: &Overlay, looked_up: &HashMap<u16, usize>) -> Numbered {
                 && let Some(text) = zero_ended(image, offset).filter(|text| reads_as_text(text, &[], looked_up))
             {
                 found.insert(offset as u32, text.to_vec());
+                if start == FLOW_SUMMARIES {
+                    kinds.insert(offset as u32, Info::Synopsis);
+                }
             }
             place += 4;
         }
     }
-    found
+    for (offset, _) in CHART_TITLE {
+        found.extend(zero_ended(image, offset as usize).map(|text| (offset, text.to_vec())));
+    }
+    (found, kinds)
 }
 
 // --- the battle lines
 
-/// The strings of one segment of the battle lines, each under its offset in the segment.
-pub fn battle_strings(segment: &[u8]) -> Option<Numbered> {
+/// A segment of the battle lines: where its records start, how many there are, and where its text
+/// starts, which is where they end.
+fn battle_records(segment: &[u8]) -> Option<(usize, usize, usize)> {
     let (magic, small, situations, records) =
         (half(segment, 0)?, half(segment, 2)?, half(segment, 4)?, half(segment, 6)?);
     if magic != BATTLE_MAGIC {
@@ -934,7 +1289,12 @@ pub fn battle_strings(segment: &[u8]) -> Option<Numbered> {
     }
     let (small, situations, records) = (usize::from(small), usize::from(situations), usize::from(records));
     let start = BATTLE_FIRST_TABLE + 8 * situations + 8 * (small & 0xFF) + 4 * (small >> 8);
-    let text = start + 8 * records;
+    Some((start, records, start + 8 * records))
+}
+
+/// The strings of one segment of the battle lines, each under its offset in the segment.
+pub fn battle_strings(segment: &[u8]) -> Option<Numbered> {
+    let (start, records, text) = battle_records(segment)?;
     let mut found = Numbered::new();
     for record in 0..records {
         let offset = text.checked_add(word(segment, start + 8 * record + 4)? as usize)?;
@@ -995,6 +1355,21 @@ pub fn data_list_strings(lists: &[u8]) -> Numbered {
     found
 }
 
+/// The names of the pilots, by record and place in it.
+fn pilot_names(lists: &[u8]) -> Numbered {
+    let records = lists.get(PILOTS).unwrap_or_default().as_chunks::<PILOT_RECORD>().0;
+    let mut found = Numbered::new();
+    for (record, data) in records.iter().enumerate() {
+        for (place, field) in PILOT_NAMES.into_iter().enumerate() {
+            let name = field_text(&data[field]);
+            if !name.is_empty() {
+                found.insert(record as u32 * PILOT_STRIDE + place as u32, name.to_vec());
+            }
+        }
+    }
+    found
+}
+
 /// The addresses the program refers to: what its 32-bit words hold, and what its code builds with a
 /// `lui` and an `addiu` or `ori`.
 fn program_targets(program: &[u8]) -> BTreeSet<u32> {
@@ -1019,6 +1394,11 @@ fn program_targets(program: &[u8]) -> BTreeSet<u32> {
     found
 }
 
+/// Whether a string of the program is not for a translation, or follows another that is.
+fn is_working(offset: u32) -> bool {
+    WORKING_STRINGS.contains(&offset) || SAME_STRINGS.iter().any(|(_, copies)| copies.contains(&offset))
+}
+
 /// The program's own strings, under their offsets in its file.
 pub fn program_strings(program: &[u8], looked_up: &HashMap<u16, usize>) -> Numbered {
     let mut found = Numbered::new();
@@ -1027,10 +1407,45 @@ pub fn program_strings(program: &[u8], looked_up: &HashMap<u16, usize>) -> Numbe
             continue;
         }
         let offset = program_offset(address);
-        if program.get(offset - 1) != Some(&0) || offset == NAME_ENTRY_LETTERS {
+        if program.get(offset - 1) != Some(&0) || is_working(offset as u32) {
             continue;
         }
-        if let Some(text) = zero_ended(program, offset).filter(|text| reads_as_text(text, &PROGRAM_CODES, looked_up)) {
+        let text = program_text(program, offset, looked_up);
+        if let Some(text) = text.filter(|text| reads_as_text(text, &PROGRAM_CODES, looked_up)) {
+            found.insert(offset as u32, text.to_vec());
+        }
+    }
+    for offset in TWO_BYTE_STRINGS {
+        found.extend(program_text(program, offset as usize, looked_up).map(|text| (offset, text.to_vec())));
+    }
+    for places in MADE_IN_CODE {
+        let characters = places.iter().filter_map(|place| program.get(*place as usize..*place as usize + 2));
+        let text = characters.flatten().copied().collect::<Vec<u8>>();
+        if reads_as_text(&text, &[], looked_up) {
+            found.insert(places[0], text);
+        }
+    }
+    found
+}
+
+/// The messages the program puts a value into, under their offsets in its file: the same as its
+/// other strings, but with `%s` or `%d` where the value goes. Its messages to the game's makers have
+/// ASCII letters as well, which are never drawn, and are left out.
+fn program_messages(program: &[u8], looked_up: &HashMap<u16, usize>) -> Numbered {
+    let mut found = Numbered::new();
+    for address in program_targets(program) {
+        if !(PROGRAM_CODE_END..PROGRAM_END).contains(&address) || address % PROGRAM_ALIGNMENT != 0 {
+            continue;
+        }
+        let offset = program_offset(address);
+        let Some(text) = zero_ended(program, offset).filter(|_| program[offset - 1] == 0) else { continue };
+        let pieces = pieces(text, Breaks::Byte);
+        let drawn = |piece: &Piece| matches!(piece, Piece::Code(code) if glyph_of(*code, looked_up).is_some());
+        let value = |piece: &Piece| matches!(piece, Piece::Value(_));
+        if pieces.iter().all(|piece| drawn(piece) || value(piece))
+            && pieces.iter().any(drawn)
+            && pieces.iter().any(value)
+        {
             found.insert(offset as u32, text.to_vec());
         }
     }
@@ -1103,6 +1518,55 @@ pub fn help_strings(block: &[u8], entry: std::ops::Range<usize>) -> Option<Numbe
     (at == end).then_some(found)
 }
 
+/// The strings of the manual's index, under their offsets in `block`: one after another to the end
+/// of the entry, which is filled up with zero bytes.
+fn index_strings(block: &[u8], entry: std::ops::Range<usize>) -> Numbered {
+    let mut found = Numbered::new();
+    let mut at = entry.start + INDEX_STRINGS;
+    while let Some(text) = zero_ended(&block[..entry.end], at) {
+        if !text.is_empty() {
+            found.insert(at as u32, text.to_vec());
+        }
+        at += text.len() + 1;
+    }
+    found
+}
+
+/// Where each name of terrain is in the start of a map's model.
+fn terrain_names(block: &[u8]) -> Vec<std::ops::Range<usize>> {
+    let entry = |place: usize| word(block, place).map(|value| value as usize);
+    let (Some(header), Some(offset), Some(size)) =
+        (entry(4), entry(8 + 8 * TERRAIN_ENTRY), entry(12 + 8 * TERRAIN_ENTRY))
+    else {
+        return Vec::new();
+    };
+    let table = block.get(header + offset..).unwrap_or_default();
+    let records = table[..size.min(table.len())].as_chunks::<TERRAIN_RECORD>().0.iter().enumerate();
+    records
+        .map(|(record, data)| (header + offset + record * TERRAIN_RECORD, field_text(&data[..TERRAIN_NAME])))
+        .take_while(|(_, name)| !name.is_empty() && name.len() < TERRAIN_NAME)
+        .map(|(start, name)| start..start + name.len())
+        .collect()
+}
+
+/// The names of terrain, each once, in the order the maps have them.
+fn terrain(disc: &Disc, looked_up: &HashMap<u16, usize>) -> Result<Vec<Vec<u8>>> {
+    let offsets = block_offsets(disc, &MAP_MODELS)?;
+    let mut found: Vec<Vec<u8>> = Vec::new();
+    for pair in offsets.windows(2) {
+        let size = u64::from(pair[1] - pair[0]).min(TERRAIN_START as u64);
+        let packed = disc.read(MAP_MODELS.file, u64::from(pair[0]), size)?;
+        let block = lz_varint::decompress_start(&packed, 0, TERRAIN_START)?;
+        for name in terrain_names(&block) {
+            let name = &block[name];
+            if name != UNNAMED && reads_as_text(name, &[], looked_up) && !found.iter().any(|known| known == name) {
+                found.push(name.to_vec());
+            }
+        }
+    }
+    Ok(found)
+}
+
 /// The summaries: each of three lines, as the game stores them, joined by zero bytes.
 fn summaries(block: &[u8]) -> Result<Vec<Vec<u8>>> {
     let entry = pack_entry(block, 0, "block 0 of HSFC.BIN")?;
@@ -1152,6 +1616,11 @@ fn credits(block: &[u8]) -> Result<Numbered> {
 pub fn prologue_strings(block: &[u8], looked_up: &HashMap<u16, usize>) -> Vec<Vec<u8>> {
     let entry = pack_entries(block).and_then(|entries| entries.first().cloned()).unwrap_or(0..0);
     let data = &block[entry];
+    prologue_chunks(data, looked_up).into_iter().map(|body| data[body].to_vec()).collect()
+}
+
+/// Where the text of each `rawt` chunk is in a block's entry.
+fn prologue_chunks(data: &[u8], looked_up: &HashMap<u16, usize>) -> Vec<std::ops::Range<usize>> {
     let is_tag = |at: usize| data.get(at..at + 4).is_some_and(|tag| tag.iter().all(u8::is_ascii_lowercase));
     let mut found = Vec::new();
     let mut at = 0;
@@ -1162,7 +1631,7 @@ pub fn prologue_strings(block: &[u8], looked_up: &HashMap<u16, usize>) -> Vec<Ve
         let Some(body) = data.get(start + 8..start + 8 + size) else { continue };
         let end = start + 8 + size;
         if reads_as_text(body, &[], looked_up) && (end == data.len() || is_tag(end)) {
-            found.push(body.to_vec());
+            found.push(start + 8..end);
             at = end;
         }
     }
@@ -1203,9 +1672,9 @@ fn strings(disc: &Disc) -> Result<Arc<Strings>> {
         };
         let text = Form::Text(Breaks::Byte);
         for overlay in overlays(disc)?.iter() {
-            let (lines, mut info) = stage_strings(overlay, &looked_up);
+            let StageStrings { lines, mut info, .. } = stage_strings(overlay, &looked_up);
             if overlay.name == FLOW {
-                info.extend(flow_info(overlay, &looked_up));
+                info.extend(flow_info(overlay, &looked_up).0);
             }
             add(overlay.name.clone(), text, lines);
             add(format!("{}{INFO}", overlay.name), text, info);
@@ -1214,19 +1683,24 @@ fn strings(disc: &Disc) -> Result<Arc<Strings>> {
             add(format!("{BATTLE_PREFIX}{index:03}"), Form::Text(Breaks::Escaped), strings);
         }
         let lists = disc.read_from(DATA_LISTS, 0)?;
-        add(DATA_LISTS_SECTION.to_string(), text, data_list_strings(&lz_varint::decompress(&lists, 0)?.0));
+        let lists = lz_varint::decompress(&lists, 0)?.0;
+        add(DATA_LISTS_SECTION.to_string(), text, data_list_strings(&lists));
+        add(PILOTS_SECTION.to_string(), text, pilot_names(&lists));
         add(PROGRAM_SECTION.to_string(), text, program_strings(&program_file(disc)?, &looked_up));
-        let library =
-            [(&ROBOTS, "srwz-ps2: robots"), (&CHARACTERS, "srwz-ps2: characters"), (&KEYWORDS, "srwz-ps2: keywords")];
-        for ((section, fields), (blocks, name)) in LIBRARY_FIELDS.iter().zip(library) {
+        add(MESSAGES_SECTION.to_string(), text, program_messages(&program_file(disc)?, &looked_up));
+        for ((section, fields), (blocks, name)) in LIBRARY_FIELDS.iter().zip(LIBRARY_FILES) {
             add(section.to_string(), text, library_strings(disc, blocks, fields, name)?);
         }
         let nisvdata = all_blocks(disc, &NISVDATA, "srwz-ps2: NISVDATA")?;
         add(SQUADS_SECTION.to_string(), text, numbered(squads(&nisvdata[SQUAD_BLOCK])?));
-        for (section, block, first) in [(SR_POINT_SECTION, SR_POINT_BLOCK, 0), (TUTORIAL_SECTION, TUTORIAL_BLOCK, 1)] {
+        for (section, block) in [(SR_POINT_SECTION, SR_POINT_BLOCK), (TUTORIAL_SECTION, TUTORIAL_BLOCK)] {
             let block = &nisvdata[block];
             let mut found = Numbered::new();
-            for (index, entry) in pack_entries(block).unwrap_or_default().into_iter().enumerate().skip(first) {
+            for (index, entry) in pack_entries(block).unwrap_or_default().into_iter().enumerate() {
+                if section == TUTORIAL_SECTION && index == 0 {
+                    found.extend(index_strings(block, entry));
+                    continue;
+                }
                 match help_strings(block, entry) {
                     Some(strings) => found.extend(strings),
                     None => return image_error(format!("page {index} of {section} is not laid out as a help page")),
@@ -1250,6 +1724,8 @@ fn strings(disc: &Disc) -> Result<Arc<Strings>> {
             text,
             numbered(places.as_chunks::<PLACE_FIELD>().0.iter().map(|field| field_text(field).to_vec()).collect()),
         );
+        add(TERRAIN_SECTION.to_string(), text, numbered(terrain(disc, &looked_up)?));
+        add(MAP_SQUADS_SECTION.to_string(), text, numbered(map_squads(disc, &looked_up)?));
         Ok(Strings { sections })
     })
 }
@@ -1359,6 +1835,10 @@ fn is_program(section: &str) -> bool {
     section == PROGRAM_SECTION
 }
 
+fn is_messages(section: &str) -> bool {
+    section == MESSAGES_SECTION
+}
+
 fn is_library(section: &str) -> bool {
     LIBRARY_FIELDS.iter().any(|(name, _)| *name == section)
 }
@@ -1383,45 +1863,172 @@ fn is_places(section: &str) -> bool {
     section == PLACES_SECTION
 }
 
+fn is_pilots(section: &str) -> bool {
+    section == PILOTS_SECTION
+}
+
+fn is_terrain(section: &str) -> bool {
+    section == TERRAIN_SECTION
+}
+
+fn is_map_squads(section: &str) -> bool {
+    section == MAP_SQUADS_SECTION
+}
+
 fn is_squads(section: &str) -> bool {
     section == SQUADS_SECTION
 }
 
-static KINDS: [TextKind; 12] = [
+/// A kind whose strings can be changed, grow, and have letters the game's font lacks.
+const fn changeable(name: &'static str, sections: fn(&str) -> bool) -> TextKind {
     TextKind {
+        insert: true,
+        grow: true,
+        new_characters: true,
         numbered_by_place: true,
-        limits: "a line of the dialogue box holds about 21 wide characters, and the box three lines under the \
-                 speaker's name; the game neither wraps a longer line nor cuts it, and it runs over the box's edge",
-        ..TextKind::new("dialogue", is_stage_lines)
-    },
-    TextKind { numbered_by_place: true, ..TextKind::new("captions", is_stage_info) },
+        ..TextKind::new(name, sections)
+    }
+}
+
+static KINDS: [TextKind; 16] = [
     TextKind {
-        numbered_by_place: true,
-        limits: "a battle line is copied into a field of 96 bytes, so it takes at most 95: 47 wide characters, a line \
-                 break taking two bytes; the band shows two lines of about 21 wide characters",
-        ..TextKind::new("battle", is_battle)
-    },
-    TextKind { numbered_by_place: true, ..TextKind::new("lists", is_data_lists) },
-    TextKind { numbered_by_place: true, ..TextKind::new("menus", is_program) },
-    TextKind { numbered_by_place: true, ..TextKind::new("library", is_library) },
-    TextKind {
-        numbered_by_place: true,
-        limits: "a string is one piece of a page, drawn where the game places it, so a sentence often runs over \
-                 several strings, each a line of the page",
-        ..TextKind::new("help", is_help)
+        wrap: true,
+        limits: "lines are fitted to the box: 504 pixels in a scene, about 55 narrow letters, and 424 over the map, \
+                 about 50, and under the speaker's name 3 of them show; the answers to a question stay a line each; \
+                 a string takes 400 bytes at most",
+        trial: Some(("stg_010.17696", "stg_010.17536")),
+        ..changeable("dialogue", is_stage_lines)
     },
     TextKind {
-        limits: "a summary has three lines, each in a field of 50 bytes: 24 wide characters",
-        ..TextKind::new("summaries", is_summary)
+        wrap: true,
+        limits: "a place's caption is one line of 552 pixels, a condition 3 lines of 464, the condition of the SR \
+                 point one of 494, and a synopsis 11 lines of 448; a glossary entry's descriptions have lines of 504; \
+                 a stage's advertisement takes 127 bytes",
+        trial: Some(("stg_010-info.36928", "stg_010-info.36944")),
+        ..changeable("captions", is_stage_info)
     },
-    TextKind { numbered_by_place: true, ..TextKind::new("credits", is_credits) },
-    TextKind { numbered_by_place: true, ..TextKind::new("prologue", is_prologue) },
-    TextKind { limits: "a map's name is in a field of 256 bytes", ..TextKind::new("places", is_places) },
     TextKind {
-        limits: "a squad's name is in a field of 28 bytes: 13 wide characters",
-        ..TextKind::new("squads", is_squads)
+        wrap: true,
+        limits: "a battle line is shown in 2 lines of 462 pixels, about 50 narrow letters each, and takes 255 bytes",
+        trial: Some(("battle_267.13412", "battle_267.13443")),
+        ..changeable("battle", is_battle)
+    },
+    TextKind {
+        limits: "nothing checks a name's width against its place on the screen, or breaks the lines of a help text",
+        trial: Some(("compdata.399072", "compdata.401920")),
+        ..changeable("lists", is_data_lists)
+    },
+    TextKind {
+        limits: "nothing checks a name's width against its place on the screen",
+        trial: Some(("pilots.0220", "pilots.0230")),
+        ..changeable("pilots", is_pilots)
+    },
+    TextKind {
+        limits: "nothing checks a string's width against its place on the screen, or breaks its lines; the heroes' \
+                 names take 7 bytes, and strings the game writes numbers or marks into keep their form, which a \
+                 note above each gives",
+        trial: Some(("program.3368456", "program.3368368")),
+        ..changeable("menus", is_program)
+    },
+    TextKind {
+        grow: false,
+        limits: "a message keeps its values, {%s} and {%d}, in the game's order; with its values it takes no more \
+                 bytes than the game's own, for which its longest words are kept elsewhere",
+        trial: Some(("messages.3411904", "messages.3411936")),
+        ..changeable("messages", is_messages)
+    },
+    TextKind {
+        wrap: true,
+        limits: "the lines of a description are fitted to 546 pixels for a robot, 336 for a character and 504 for a \
+                 keyword, as many as it needs",
+        trial: Some(("library-robots.0002", "library-robots.0090")),
+        ..changeable("library", is_library)
+    },
+    TextKind {
+        limits: "each string is drawn at its own place on a page: nothing checks its width or breaks its lines",
+        trial: Some(("tutorial.001142", "tutorial.002579")),
+        ..changeable("help", is_help)
+    },
+    TextKind {
+        wrap: true,
+        numbered_by_place: false,
+        limits: "a summary is shown in 3 lines of 384 pixels, about 55 narrow letters each",
+        trial: Some(("summary.002", "summary.001")),
+        ..changeable("summaries", is_summary)
+    },
+    TextKind {
+        limits: "nothing checks the width of a line",
+        trial: Some(("credits.14522", "credits.14476")),
+        ..changeable("credits", is_credits)
+    },
+    TextKind {
+        wrap: true,
+        limits: "lines are fitted to 528 pixels, about 50 narrow letters, and a string has no more of them than the \
+                 game's own",
+        trial: Some(("prologue.022", "prologue.020")),
+        ..changeable("prologue", is_prologue)
+    },
+    TextKind {
+        numbered_by_place: false,
+        limits: "a name takes 255 bytes at most",
+        trial: Some(("places.002", "places.001")),
+        ..changeable("places", is_places)
+    },
+    TextKind {
+        numbered_by_place: false,
+        limits: "nothing checks a name's width against its place on the screen",
+        trial: Some(("terrain.000", "terrain.002")),
+        ..changeable("terrain", is_terrain)
+    },
+    TextKind {
+        numbered_by_place: false,
+        limits: "nothing checks a name's width against its place on the screen",
+        trial: Some(("map-squads.000", "map-squads.001")),
+        ..changeable("map squads", is_map_squads)
+    },
+    TextKind {
+        numbered_by_place: false,
+        limits: "a name takes 27 bytes at most, 27 narrow letters or 13 wide characters: a saved game keeps it",
+        trial: Some(("squads.061", "squads.063")),
+        ..changeable("squads", is_squads)
     },
 ];
+
+/// What a translator should know about one string.
+fn string_note(section: &str, number: u32) -> Option<&'static str> {
+    let of_program = section == PROGRAM_SECTION;
+    let made_in_code = |index: usize| MADE_IN_CODE[index][0] == number;
+    Some(if section == "flow-info" && number == CHART_NUMBER {
+        "What is before a stage's number in the scenario chart. It must end with ００, which the game replaces."
+    } else if !of_program {
+        return None;
+    } else if SPIRIT_MARKS.contains(&number) {
+        "A row of marks, one for each spirit command. Each is drawn as wide as one of the game's own characters: \
+         write one to three narrow letters for each, in the same order, with a space between them."
+    } else if RATED_ROWS.contains(&number) {
+        "Marks for air, land, sea and space, with a rating drawn after each. Each is drawn as wide as one of the \
+         game's own characters: write one or two narrow letters for each, with a wide blank between them."
+    } else if number == TERRAIN_MARKS {
+        "Three marks, each replaced by that of air, land or water where a unit can go: write a character for each."
+    } else if TWO_BYTE_STRINGS.contains(&number) {
+        "Drawn beside the other two of its kind, or a dash, in the room of three characters: keep it to a letter or \
+         two."
+    } else if number == NUMBER_AND_TERRAIN {
+        "The game writes a number over the two wide blanks, and what follows the character after them itself: keep \
+         both."
+    } else if COUNTED_STRINGS.iter().any(|(counted, _)| *counted == number) {
+        "The game adds to the digits: keep them, in their order. What is around them may be longer."
+    } else if SAME_STRINGS.iter().any(|(first, _)| *first == number) {
+        "A name the player can change, which a saved game keeps: 7 bytes at most, 7 narrow letters."
+    } else if made_in_code(2) || made_in_code(3) {
+        "The game draws a picture over the blanks, 100 pixels from the start: five of its own characters, or about \
+         ten narrow letters."
+    } else if OVER_BLANKS.contains(&number) {
+        "The game draws a picture over the three wide blanks, from the end of the text: keep （　　　） at the end."
+    } else {
+        return None;
+    })
+}
 
 /// The adapter itself: what the rest of this module knows, on the contract every game follows.
 pub struct Srwz;
@@ -1478,8 +2085,16 @@ impl Adapter for Srwz {
         &KINDS
     }
 
+    fn fonts(&self) -> &'static [&'static str] {
+        insert::FONTS
+    }
+
     fn extract(&self, image: &Image) -> Result<Pack> {
         Ok(Pack::of(extract(image.disc()?)?))
+    }
+
+    fn write(&self, image: &Image, pack: &Pack, output: &Path, options: &BuildOptions) -> Result<Built> {
+        insert::build(image.disc()?, &pack.texts, output, options)
     }
 
     fn note(&self, section: &str, number: Option<u32>) -> Option<String> {
@@ -1495,16 +2110,39 @@ impl Adapter for Srwz {
                     .map(|(_, _, about)| format!("Entry {}: {about}.", number / LIBRARY_STRIDE)),
             };
         }
-        if number.is_some() {
-            return None;
+        if let Some(number) = number {
+            return string_note(section, number).map(String::from);
         }
-        let note = if is_stage_info(section) && section.starts_with(FLOW) {
-            "The intermission's summary of each stage, and its three button hints."
+        let note = if section == "flow-info" {
+            "The scenario chart's synopses of the stages, at most 11 lines of 448 pixels, the pieces of its titles, \
+             and three button hints."
         } else if is_stage_info(section) {
-            "The stage's captions of places, its conditions of victory, defeat and SR point, and the glossary \
-             entries its lines link to: for each, the term, its series and two descriptions."
+            "The stage's captions of places, its conditions of victory, defeat and SR point, the glossary entries \
+             its lines link to (for each, the term, its series and two descriptions), its advertisement, and \
+             messages of its own. The window of the conditions shows three lines of victory and three of defeat in \
+             all. A glossary term must be written as it is between 《 and 》 in the lines."
+        } else if is_stage_lines(section) {
+            "The first line of a string is who speaks, when the second opens with a quote or a bracket. 《 and 》 \
+             around a term make a link to the glossary: the term is written as in the section of the same name \
+             that ends in -info."
         } else if is_summary(section) {
-            "The summary of each stage shown when a game is loaded: three lines, each of 24 wide characters at most."
+            "The summary of each stage shown when a game is loaded: three lines of 384 pixels, about 55 narrow \
+             letters each."
+        } else if is_data_lists(section) {
+            "The names of units, weapons, skills, parts and pieces of music, with their help, and what pilots say as \
+             they retreat. In the help, {<14>} is an icon, {<-5>} a button and {[10]} a space of so many pixels. A \
+             line of help has room for about 60 narrow letters."
+        } else if is_program(section) {
+            "Many of these are labels with a number or another text beside them, which the game puts at a place of \
+             its own: a translation should be about as wide on the screen as the original. A narrow letter is about \
+             half as wide as a character of the game's own. Labels of one character a line are drawn downwards."
+        } else if is_pilots(section) {
+            "Each pilot's names: numbered by the pilot times ten, 0 what it is called in lists, 1 its family name, 2 \
+             its given name."
+        } else if is_map_squads(section) {
+            "The names of the squads on the maps, each once: a change is made in every stage."
+        } else if is_terrain(section) {
+            "The names of the terrain, each once: a change is made on every map."
         } else {
             return None;
         };

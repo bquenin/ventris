@@ -6,9 +6,10 @@
 //!
 //! `write_image` writes a changed copy: bytes replaced inside files that keep their size, and new
 //! contents of any size for the file that ends the image, which is where a game's large archive
-//! tends to be. A PS2 disc also describes its files a second time, as UDF. That copy is not
-//! rewritten, since the console finds files through ISO 9660; only the UDF marker that must sit in
-//! the last sector moves.
+//! tends to be. `write_image_with` also gives files that lie anywhere new contents, in their old
+//! place or in a stretch of the disc that nothing uses. A PS2 disc also describes its files a second
+//! time, as UDF. That copy is not rewritten, since the console finds files through ISO 9660; only the
+//! UDF marker that must sit in the last sector moves.
 
 use std::any::Any;
 use std::collections::{BTreeMap, HashMap};
@@ -276,6 +277,30 @@ impl Disc {
     }
 }
 
+/// Give a program one more part to be loaded: `data`, at `address`. A program lists its parts in the
+/// headers at its start; part `header` is one that loads nothing, as the ones that only name the
+/// memory an overlay will use, and it becomes the new part. The data goes at the end of the file.
+pub fn add_part(program: &mut Vec<u8>, header: usize, address: u32, data: &[u8]) -> Result<()> {
+    const HEADER_SIZE: usize = 32;
+    const LOADED: u32 = 1;
+    let word = |program: &[u8], at: usize| {
+        program.get(at..at + 4).map(|bytes| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    };
+    let count = program.get(44..46).map_or(0, |bytes| usize::from(u16::from_le_bytes([bytes[0], bytes[1]])));
+    let start = word(program, 28).map_or(0, |start| start as usize) + HEADER_SIZE * header;
+    let (kind, size) = (word(program, start), word(program, start + 16));
+    if !program.starts_with(b"\x7fELF") || header >= count || kind != Some(LOADED) || size != Some(0) {
+        return image_error(format!("the program has no unused part {header}"));
+    }
+    program.resize(program.len().next_multiple_of(0x80), 0);
+    let fields = [LOADED, program.len() as u32, address, address, data.len() as u32, data.len() as u32];
+    for (index, field) in fields.iter().enumerate() {
+        program[start + 4 * index..][..4].copy_from_slice(&field.to_le_bytes());
+    }
+    program.extend_from_slice(data);
+    Ok(())
+}
+
 /// The program a `SYSTEM.CNF` names, from a line such as `BOOT2 = cdrom0:\SLPS_251.72;1`: the name
 /// runs up to the semicolon.
 fn boot_name_in(config: &str) -> Option<String> {
@@ -361,6 +386,14 @@ pub(crate) fn sectors_for(size: u64) -> u64 {
 /// New contents for the file that ends an image: its name, and its bytes in pieces.
 pub type Tail<'a> = (&'a str, &'a mut dyn Iterator<Item = Result<Vec<u8>>>);
 
+/// New contents of any size for a file that does not end the image, and the sector they start at:
+/// where the file is now, when they fit there, or a stretch of the disc that holds nothing.
+pub struct Placed<'a> {
+    pub name: &'a str,
+    pub sector: u32,
+    pub data: Vec<u8>,
+}
+
 /// A copy of an image while it is being written: the image it is read from and the file it goes to.
 struct Copy<'a> {
     source: File,
@@ -407,6 +440,61 @@ impl Copy<'_> {
 /// What can be refused is refused before anything is written. If writing fails part-way, what was
 /// written is removed.
 pub fn write_image(disc: &Disc, output: &Path, patches: &[(&str, u64, Vec<u8>)], tail: Option<Tail<'_>>) -> Result<()> {
+    write_image_with(disc, output, patches, &[], tail)
+}
+
+/// Check that `placed` go where nothing else is: inside the image, apart from each other and from
+/// every other file, and over sectors that are zero in the original where they leave their file's
+/// old place.
+fn check_placed(disc: &Disc, placed: &[Placed<'_>], image_size: u64) -> Result<()> {
+    let stretch = |sector: u32, size: u64| (u64::from(sector), u64::from(sector) + sectors_for(size));
+    let meet = |a: (u64, u64), b: (u64, u64)| a.0 < b.1 && b.0 < a.1;
+    for (at, Placed { name, sector, data }) in placed.iter().enumerate() {
+        let (old_sector, old_size) = disc.entry(name)?;
+        if u32::try_from(data.len()).is_err() {
+            return image_error(format!("{name} would be {} bytes, more than a file on a disc can be", data.len()));
+        }
+        let place = stretch(*sector, data.len() as u64);
+        if place.1 * SECTOR > image_size {
+            return image_error(format!("{name} would end after the end of the image"));
+        }
+        let others = disc.files.iter().filter(|(other, _)| other.as_str() != *name);
+        let others = others.map(|(other, (sector, size))| (other.as_str(), stretch(*sector, u64::from(*size))));
+        let placed_before =
+            placed[..at].iter().map(|other| (other.name, stretch(other.sector, other.data.len() as u64)));
+        if let Some((other, _)) =
+            others.chain(placed_before).find(|(other, taken)| *other == *name || meet(place, *taken))
+        {
+            return image_error(format!("{name} cannot be put at sector {sector}: {other} is there"));
+        }
+        let old = stretch(old_sector, u64::from(old_size));
+        let mut sector = place.0;
+        while sector < place.1 {
+            if (old.0..old.1).contains(&sector) {
+                sector = old.1;
+                continue;
+            }
+            let end = if sector < old.0 { place.1.min(old.0) } else { place.1 };
+            let end = end.min(sector + CHUNK as u64 / SECTOR);
+            if disc.sectors(sector, (end - sector) * SECTOR)?.iter().any(|byte| *byte != 0) {
+                return image_error(format!("{name} cannot be put at sector {}: the disc is not empty there", place.0));
+            }
+            sector = end;
+        }
+    }
+    Ok(())
+}
+
+/// `write_image`, with new contents for files that lie anywhere on the disc. ISO 9660's records of
+/// their place and size are brought up to date; a list of files the game keeps of its own is the
+/// adapter's to patch. A file given new contents takes no patches.
+pub fn write_image_with(
+    disc: &Disc,
+    output: &Path,
+    patches: &[(&str, u64, Vec<u8>)],
+    placed: &[Placed<'_>],
+    tail: Option<Tail<'_>>,
+) -> Result<()> {
     let image_size = fs::metadata(&disc.path).map_err(at(&disc.path))?.len();
     // The file that ends the image, when it is given new contents: its first sector and its size.
     let mut ending = None;
@@ -416,6 +504,13 @@ pub fn write_image(disc: &Disc, output: &Path, patches: &[(&str, u64, Vec<u8>)],
             Some((first, old_size)) if Some(*first) == last => ending = Some((u64::from(*first), u64::from(*old_size))),
             _ => return image_error(format!("{name} is not the file that ends {}", disc.path.display())),
         }
+    }
+    check_placed(disc, placed, image_size)?;
+    let ends = |name: &str| tail.as_ref().is_some_and(|(ending, _)| *ending == name);
+    if let Some(both) =
+        placed.iter().find(|file| ends(file.name) || patches.iter().any(|(name, ..)| *name == file.name))
+    {
+        return image_error(format!("{} is given new contents and changed as well", both.name));
     }
     // Where in the image each patch goes.
     let mut places = Vec::new();
@@ -474,6 +569,12 @@ pub fn write_image(disc: &Disc, output: &Path, patches: &[(&str, u64, Vec<u8>)],
         }
         for (place, data) in places {
             copy.write_at(place, data)?;
+        }
+        for Placed { name, sector, data } in placed {
+            copy.write_at(u64::from(*sector) * SECTOR, data)?;
+            copy.write(&vec![0; ((data.len() as u64).wrapping_neg() % SECTOR) as usize])?;
+            copy.write_at(disc.records[*name] + RECORD_SECTOR, &both_ways(*sector))?;
+            copy.write_at(disc.records[*name] + RECORD_SIZE, &both_ways(data.len() as u32))?;
         }
         Ok(())
     })();
@@ -692,6 +793,38 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_file_is_given_new_contents_where_the_disc_is_empty() {
+        let folder = tempfile::tempdir().unwrap();
+        let image = image(folder.path());
+        let out = folder.path().join("out.iso");
+        let disc = Disc::open(&image).unwrap();
+        let place = |name, sector, data: &[u8]| Placed { name, sector, data: data.to_vec() };
+        // One file moves to the empty sectors at the start and grows, the other shrinks where it is.
+        let grown = [7; 5000];
+        let placed = [place("SUB/NOTE.TXT", 3, &grown), place("DATA.BIN", 21, b"short")];
+        write_image_with(&disc, &out, &[("SYSTEM.CNF", 0, b"boot".to_vec())], &placed, None).unwrap();
+        let built = Disc::open(&out).unwrap();
+        assert_eq!((built.files["SUB/NOTE.TXT"], built.files["DATA.BIN"]), ((3, 5000), (21, 5)));
+        assert_eq!(built.read_from("SUB/NOTE.TXT", 0).unwrap(), grown);
+        assert_eq!(built.read_from("DATA.BIN", 0).unwrap(), b"short");
+        assert_eq!(built.read("SYSTEM.CNF", 0, 5).unwrap(), b"boot2");
+        assert_eq!(fs::metadata(&out).unwrap().len(), fs::metadata(&image).unwrap().len());
+        // Over another file, over what no file says it holds, past the end, or twice in one place.
+        let bad = folder.path().join("bad.iso");
+        let refused = |placed: &[Placed<'_>]| fault(write_image_with(&disc, &bad, &[], placed, None));
+        assert!(refused(&[place("DATA.BIN", 20, b"x")]).ends_with("SYSTEM.CNF is there"));
+        assert!(refused(&[place("SUB/NOTE.TXT", 23, &[1; 3000])]).ends_with("the disc is not empty there"));
+        assert!(refused(&[place("SUB/NOTE.TXT", 17, &[1; 3000])]).ends_with("the disc is not empty there"));
+        assert!(refused(&[place("SUB/NOTE.TXT", 25, &[1; 3000])]).ends_with("after the end of the image"));
+        let twice = [place("SUB/NOTE.TXT", 3, b"x"), place("DATA.BIN", 3, b"y")];
+        assert!(refused(&twice).ends_with("SUB/NOTE.TXT is there"));
+        let changed = [("DATA.BIN", 0, vec![1])];
+        let both = write_image_with(&disc, &bad, &changed, &[place("DATA.BIN", 3, b"y")], None);
+        assert_eq!(fault(both), "DATA.BIN is given new contents and changed as well");
+        assert!(!bad.exists());
+    }
+
+    #[test]
     fn a_copy_that_cannot_be_finished_is_not_left_behind() {
         let folder = tempfile::tempdir().unwrap();
         let image = image(folder.path());
@@ -705,6 +838,28 @@ pub(crate) mod tests {
         let before = fs::read(&image).unwrap();
         assert!(fault(write_image(&disc, &image, &[], None)).contains("is the image being read"));
         assert!(fs::read(&image).unwrap() == before);
+    }
+
+    #[test]
+    fn a_program_is_given_one_more_part() {
+        // Two parts: one with contents, one that loads nothing.
+        let mut program = vec![0; 0x200];
+        program[..4].copy_from_slice(b"\x7fELF");
+        program[28] = 52;
+        program[44] = 2;
+        for (at, value) in [(52, 1u32), (52 + 16, 0x40), (84, 1), (84 + 8, 0x20_0000)] {
+            program[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        program.push(9);
+        let before = program.clone();
+        assert!(add_part(&mut program, 0, 0x30_0000, b"new").is_err());
+        assert!(add_part(&mut program, 2, 0x30_0000, b"new").is_err());
+        assert_eq!(program, before);
+        add_part(&mut program, 1, 0x30_0000, b"new").unwrap();
+        assert_eq!((program.len(), &program[0x280..]), (0x283, &b"new"[..]));
+        let field = |at: usize| u32::from_le_bytes(program[84 + at..88 + at].try_into().unwrap());
+        assert_eq!([0, 4, 8, 12, 16, 20].map(field), [1, 0x280, 0x30_0000, 0x30_0000, 3, 3]);
+        assert_eq!(program[..84], before[..84]);
     }
 
     #[test]

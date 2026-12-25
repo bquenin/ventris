@@ -56,7 +56,7 @@ pub struct BuiltIn {
 
 /// The fonts built into the program. Each is here because its terms let it be passed on inside
 /// another program, and because it has been looked at in a game.
-pub static BUILT_IN: [BuiltIn; 3] = [
+pub static BUILT_IN: [BuiltIn; 4] = [
     BuiltIn {
         name: "unifont",
         about: "GNU Unifont 18.0.01, 16 pixels tall, with a glyph for nearly every character of Unicode",
@@ -72,6 +72,14 @@ pub static BUILT_IN: [BuiltIn; 3] = [
         terms: include_str!("../fonts/dejavu-LICENSE.txt"),
         bdf: true,
         data: include_bytes!("../fonts/dejavu-condensed-bold.bdf.gz"),
+    },
+    BuiltIn {
+        name: "dejavu-condensed",
+        about: "DejaVu Sans Condensed 2.37, drawn large for a cell of 24 by 24 pixels: Latin, Greek, Cyrillic",
+        license: "Bitstream Vera Fonts licence, with the DejaVu changes in the public domain",
+        terms: include_str!("../fonts/dejavu-LICENSE.txt"),
+        bdf: true,
+        data: include_bytes!("../fonts/dejavu-condensed.bdf.gz"),
     },
     BuiltIn {
         name: "unscii-8",
@@ -863,7 +871,7 @@ mod tests {
     fn the_built_in_fonts_are_read_like_files() {
         // Each is found by its name, has its terms with it, and gives glyphs.
         let names: Vec<&str> = BUILT_IN.iter().map(|font| font.name).collect();
-        assert_eq!(names, ["unifont", "dejavu-condensed-bold", "unscii-8"]);
+        assert_eq!(names, ["unifont", "dejavu-condensed-bold", "dejavu-condensed", "unscii-8"]);
         assert!(
             BUILT_IN.iter().all(|font| !font.about.is_empty() && !font.license.is_empty() && font.terms.len() > 100)
         );

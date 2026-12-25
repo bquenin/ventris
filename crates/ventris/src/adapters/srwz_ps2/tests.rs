@@ -37,7 +37,7 @@ fn game() -> Option<Disc> {
 #[test]
 fn the_adapter_declares_itself_properly() {
     assert_eq!(declaration_faults(&ADAPTER), Vec::<String>::new());
-    assert!(!ADAPTER.can_insert());
+    assert!(KINDS.iter().all(|kind| kind.insert));
     let kind = |section: &str| ADAPTER.kind_of(section).map(|kind| kind.name);
     assert_eq!(
         (kind("stg_010"), kind("stg_003a"), kind("stg_clear"), kind("flow")),
@@ -55,6 +55,10 @@ fn the_adapter_declares_itself_properly() {
     assert_eq!(
         (kind("summary"), kind("credits"), kind("prologue"), kind("places"), kind("squads")),
         (Some("summaries"), Some("credits"), Some("prologue"), Some("places"), Some("squads"))
+    );
+    assert_eq!(
+        (kind("pilots"), kind("terrain"), kind("map-squads"), kind("messages")),
+        (Some("pilots"), Some("terrain"), Some("map squads"), Some("messages"))
     );
     assert_eq!((kind("stg_"), kind("stage"), kind("library-weapons")), (None, None, None));
 }
@@ -101,7 +105,7 @@ fn a_string_is_characters_line_breaks_and_tags() {
     assert_eq!(decode(&hex("81 75 5c 6e 81 76 0a"), Breaks::Escaped, &table), "「\n」{0A}");
     assert_eq!(encode("「\n」{0A}", Breaks::Escaped, &table).unwrap(), hex("81 75 5c 6e 81 76 0a"));
     // What the font lacks is refused, in words a translator can act on.
-    assert_eq!(message(encoded("Hi")), "the game's font has no 'H'; a Latin letter or a digit is written full-width");
+    assert_eq!(message(encoded("Hi")), "the game's font has no 'H'");
     assert_eq!(message(encoded("{G:4142}")), "unknown tag {G:4142}");
 }
 
@@ -235,7 +239,81 @@ fn library_strings_are_numbered_by_entry_and_field() {
     }
     assert_eq!(ADAPTER.note("library-robots", Some(3205)).as_deref(), Some("Entry 320: its description."));
     assert_eq!(ADAPTER.note("library-robots", Some(3208)), None);
-    assert!(ADAPTER.note("stg_010-info", None).is_some() && ADAPTER.note("stg_010", None).is_none());
+    assert!(ADAPTER.note("stg_010-info", None).is_some() && ADAPTER.note("credits", None).is_none());
+    assert!(ADAPTER.note("program", Some(SPIRIT_MARKS[0])).is_some() && ADAPTER.note("credits", Some(0)).is_none());
+}
+
+#[test]
+fn the_limits_a_translator_reads_are_those_a_build_keeps() {
+    let limits = |section: &str| ADAPTER.kind_of(section).unwrap().limits;
+    let says = |section: &str, numbers: &[usize]| {
+        numbers
+            .iter()
+            .all(|number| limits(section).split(|char: char| !char.is_numeric()).any(|word| word == number.to_string()))
+    };
+    assert!(says(
+        "stg_010",
+        &[insert::SCENE_WIDTH, insert::MAP_WIDTH, insert::DIALOGUE_LINES - 1, insert::DIALOGUE_BYTES]
+    ));
+    assert!(says("stg_010-info", &[insert::CAPTION_WIDTH, insert::CONDITION_WIDTH, insert::CONDITION_LINES]));
+    assert!(says("stg_010-info", &[insert::POINT_WIDTH, insert::SYNOPSIS_WIDTH, insert::SYNOPSIS_LINES]));
+    assert!(says("battle_267", &[insert::BATTLE_WIDTH, insert::BATTLE_TEXT_LINES, letters::BATTLE_BUFFER - 1]));
+    assert!(says("library-robots", &insert::LIBRARY_WIDTHS.map(|(_, width)| width)));
+    assert!(says("summary", &[insert::SUMMARY_WIDTH, SUMMARY_LINES]));
+    assert!(says("prologue", &[insert::PROLOGUE_WIDTH]));
+    assert!(says("places", &[PLACE_FIELD - 1]) && says("squads", &[SQUAD_NAME.len() - 1]));
+}
+
+// --- the narrow letters
+
+fn narrow_letters(text: &str) -> letters::Letters {
+    letters::Letters::new(&text.chars().collect(), &crate::fonts::Font::built_ins(insert::FONTS), &[0; GLYPH_BYTES])
+        .unwrap()
+}
+
+#[test]
+fn a_letter_is_a_byte_the_game_has_no_use_for() {
+    let letters = narrow_letters("Aé9.$ €");
+    assert_eq!((letters.byte('A'), letters.byte('9'), letters.byte('.')), (Some(b'A'), Some(0x0B), Some(0x0C)));
+    assert_eq!(letters.byte('B'), None);
+    let bytes: BTreeSet<u8> = "Aé9.$ €".chars().filter_map(|char| letters.byte(char)).collect();
+    assert_eq!(bytes.len(), 7);
+    // A code of the drawing loop, the first byte of a two-byte character, or the end of a string.
+    let taken = |byte: u8| matches!(byte, 0 | 0x0A | 0x2E..=0x3D | 0x81..=0x9F | 0xE0..=0xFC | b'$' | b'%' | b'\\');
+    assert!(bytes.iter().all(|byte| !taken(*byte)));
+    // An accented letter keeps its byte whatever else a pack uses.
+    assert_eq!(letters.byte('é'), narrow_letters("éàüÀ").byte('é'));
+    // Every letter is narrower than a cell, and drawn in proportion to the text's size.
+    assert!(
+        (8..20).contains(&letters.advance('A', 24))
+            && letters.advance('A', 12).abs_diff(letters.advance('A', 24) / 2) <= 1
+    );
+}
+
+#[test]
+fn a_mark_is_drawn_in_one_cell_and_made_narrower_to_fit() {
+    let letters = narrow_letters("SoWm");
+    let ink = |cell: [u8; GLYPH_BYTES]| -> Vec<bool> {
+        let level = |at: usize| cell[at / 2] >> (4 * (at % 2)) & 0xF;
+        (0..GLYPH_SIZE).map(|x| (0..GLYPH_SIZE).any(|y| level(y * GLYPH_SIZE + x) > 0)).collect()
+    };
+    for mark in ["S", "So"] {
+        let columns = ink(letters.cell(mark).unwrap());
+        assert!(!columns[0] && !columns[GLYPH_SIZE - 1] && columns.contains(&true), "{mark}");
+    }
+    assert!(letters.cell("WmWm").is_none());
+    assert!(letters.cell("x").is_none());
+}
+
+#[test]
+fn what_stands_for_a_text_kept_elsewhere_has_no_byte_the_game_reads() {
+    for index in 0..letters::SHORT_POINTERS + letters::LONG_POINTERS {
+        let short = if index < letters::SHORT_POINTERS { letters::short_pointer(index).to_vec() } else { Vec::new() };
+        let long = if index < letters::LONG_POINTERS { letters::pointer(index).to_vec() } else { Vec::new() };
+        assert!(short.iter().chain(&long).all(|byte| matches!(byte, 0x1B..=0x1F | 0xA0..=0xDF)));
+    }
+    assert_eq!((letters::short_pointer(0), letters::short_pointer(127)), ([0x1B, 0xA0], [0x1C, 0xDF]));
+    assert_eq!(letters::pointer(letters::LONG_POINTERS - 1), [0x1F, 0xDF, 0xDF]);
 }
 
 // --- on the game itself
@@ -290,18 +368,20 @@ fn every_body_of_text_has_the_strings_it_was_counted_to_have() {
     };
     // 70,794 lines and choices in 171 stages and 296 in the intermission.
     assert_eq!(count(is_stage_lines), (172, 71_090));
-    assert_eq!(count(is_stage_info), (163, 1_894));
+    assert_eq!(count(is_stage_info), (178, 2_113));
     assert_eq!(count(is_battle), (288, 58_740));
     assert_eq!(count(is_data_lists), (1, 3_435));
-    assert_eq!(count(is_program), (1, 2_240));
+    assert_eq!(count(is_program), (1, 2_213));
     // Robots: 321 of 7 fields and one reading; characters: 411 of 6; keywords: 52 of 4.
     assert_eq!(count(is_library), (3, 321 * 7 + 1 + 411 * 6 + 52 * 4));
-    assert_eq!(count(is_help), (2, 114 + 2_609));
+    assert_eq!(count(is_help), (2, 114 + 2_873));
     assert_eq!(count(is_summary), (1, 209));
     assert_eq!(count(is_credits), (1, 149));
     assert_eq!(count(is_prologue), (1, 28));
     assert_eq!(count(is_places), (1, 195));
     assert_eq!(count(is_squads), (1, 104));
+    let others = ["map-squads", "messages", "pilots", "terrain"].map(|section| script[section].len());
+    assert_eq!(others, [328, 49, 2_452, 83]);
     // The first line of a new game on Rand's route, seen on screen, and its address.
     assert_eq!(
         script["stg_010"][&0x6720],
@@ -334,6 +414,86 @@ fn every_string_of_the_data_lists_is_pointed_at_and_every_record_finds_text() {
         at += 1;
     }
     assert_eq!((strings.len(), all), (3_435, 3_435));
+}
+
+#[test]
+fn the_strings_the_program_changes_in_place_are_what_a_build_takes_them_for() {
+    let Some(disc) = game() else { return };
+    let table = looked_up(&disc).unwrap();
+    let program = program_file(&disc).unwrap();
+    let text = |offset: u32| decode(zero_ended(&program, offset as usize).unwrap(), Breaks::Byte, &table);
+    for (first, copies) in SAME_STRINGS {
+        assert!(copies.iter().all(|copy| text(*copy) == text(first)), "{first}");
+    }
+    for (_, copy, _) in HEROES {
+        assert!(!text(copy).is_empty());
+    }
+    assert_eq!(TWO_BYTE_STRINGS.map(text), ["空", "陸", "水"]);
+    assert_eq!(COUNTED_STRINGS.map(|(offset, _)| text(offset)), ["援攻０／０", "０／０", "１．"]);
+    for (offset, places) in COUNTED_STRINGS {
+        assert!(places.iter().all(|place| text(offset).chars().nth(place / 2).is_some_and(char::is_numeric)));
+    }
+    assert!(RATED_ROWS.iter().all(|row| text(*row) == "空　陸　海　宇"));
+    assert!(OVER_BLANKS.iter().all(|offset| text(*offset).ends_with("（　　　）")));
+    assert_eq!((text(TERRAIN_MARKS), text(NUMBER_AND_TERRAIN)), ("一一一".into(), "【　　／一一一】".into()));
+    // Sixteen or seventeen marks, on a line or two.
+    let marks = SPIRIT_MARKS.map(|offset| text(offset).chars().filter(|char| *char != '\n').count());
+    assert_eq!(marks, [16, 16, 17, 17, 16, 16]);
+    // The texts the code makes.
+    let strings = program_strings(&program, &table);
+    let made = MADE_IN_CODE.map(|places| decode(&strings[&places[0]], Breaks::Byte, &table));
+    let expected = [
+        "空専用",
+        "陸専用",
+        "格闘武器（　　）",
+        "射撃武器（　　）",
+        "合体・",
+        "合体攻撃武器",
+        "通常武器",
+        "サイズ補正無視",
+        "バリア貫通",
+    ];
+    assert_eq!(made, expected);
+    // The cells of the font for the marks are free.
+    let sheet = font(&disc).unwrap();
+    for code in FREE_CODES.into_iter().flatten() {
+        let glyph = glyph_of(code, &table).unwrap() * GLYPH_BYTES;
+        assert!(character(code).is_none() && sheet[glyph..glyph + GLYPH_BYTES].iter().all(|byte| *byte == 0));
+    }
+}
+
+#[test]
+fn a_build_says_which_strings_do_not_fit_and_why() {
+    let Some(disc) = game() else { return };
+    let mut script = Script::new();
+    let mut set = |section: &str, number: u32, text: &str| {
+        script.entry(section.to_string()).or_default().insert(number, text.to_string());
+    };
+    set("program", SPIRIT_MARKS[0], "Va So");
+    set("program", COUNTED_STRINGS[0].0, "Support 1/0");
+    set("program", NUMBER_AND_TERRAIN, "[--/---]");
+    set("program", SAME_STRINGS[0].0, "Maximilian");
+    set("flow-info", CHART_NUMBER, "Episode");
+    set("squads", 0, "A squad with a name of many letters");
+    set("battle_267", 13_412, &"I will show you how I fight! ".repeat(6));
+    let output = std::env::temp_dir().join("ventris-srwz-refused.iso");
+    let said = message(insert::build(&disc, &script, &output, &BuildOptions::default()));
+    assert!(!output.exists());
+    println!("{said}");
+    for (name, why) in [
+        ("program.3424176", "must have 16 marks, with a space between them, and has 2"),
+        ("program.3417880", "must have the digits ００"),
+        ("program.3426320", "must have the two wide blanks"),
+        ("program.3372800", "takes 10 bytes, and there is room for 7: shorten it"),
+        ("flow-info.73392", "must end with ００"),
+        ("squads.000", "takes 35 bytes, and there is room for 27: shorten it"),
+        ("battle_267.13412", "and the battle band shows 2: shorten it"),
+    ] {
+        assert!(
+            said.lines().any(|line| line.contains(&format!("string {name}")) && line.contains(why)),
+            "{name}\n{said}"
+        );
+    }
 }
 
 #[test]
@@ -419,17 +579,18 @@ fn made_up_overlay() -> Overlay {
 
 #[test]
 fn a_stages_lines_and_choices_are_the_records_that_hold_together() {
-    let (lines, _) = stage_strings(&made_up_overlay(), &table());
+    let StageStrings { lines, .. } = stage_strings(&made_up_overlay(), &table());
     let kana = |trail: u8| vec![0x82, trail];
     assert_eq!(lines, BTreeMap::from([(0x280, kana(0xA0)), (0x2A0, kana(0xA4)), (0x2C0, kana(0xA8))]));
 }
 
 #[test]
 fn a_stages_captions_glossary_entries_and_conditions_are_its_other_strings() {
-    let (_, info) = stage_strings(&made_up_overlay(), &table());
+    let StageStrings { info, .. } = stage_strings(&made_up_overlay(), &table());
     let offsets: Vec<u32> = info.keys().copied().collect();
-    // The caption; the glossary entry's term, series and two descriptions; three conditions.
-    assert_eq!(offsets, [0x2B0, 0x2D0, 0x2E0, 0x2F0, 0x300, 0x310, 0x320, 0x330]);
+    // What a record that is no line points at; the caption; the glossary entry's term, series and two
+    // descriptions; three conditions.
+    assert_eq!(offsets, [0x290, 0x2B0, 0x2D0, 0x2E0, 0x2F0, 0x300, 0x310, 0x320, 0x330]);
 }
 
 #[test]

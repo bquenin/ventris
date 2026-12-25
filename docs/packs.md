@@ -110,6 +110,7 @@ They are named for each game by `ventris games`, and `ventris licenses` shows th
 | --- | --- |
 | `unifont` | [GNU Unifont](https://unifoundry.com/unifont/): 16 pixels tall, with a glyph for nearly every character of Unicode |
 | `dejavu-condensed-bold` | DejaVu Sans Condensed Bold, drawn for a cell of 12 by 16 pixels: Latin, Greek and Cyrillic |
+| `dejavu-condensed` | DejaVu Sans Condensed, the regular weight, drawn for a cell of 24 by 24 pixels: Latin, Greek and Cyrillic |
 | `unscii-8` | [Unscii-8](http://viznut.fi/unscii/): 8 by 8 pixels, for text drawn in small tiles |
 
 A font is used once the game's own lacks a character your text uses. A pack that keeps to the game's
@@ -374,6 +375,42 @@ Each game's limits are given by `ventris games`. What follows is what else a pac
   that still does not fit is refused, with the page that is too full.
 - In the lists and the menus, the strings a pack changes share the room they had between them: one may be
   longer where others are shorter.
+
+### Super Robot Wars Z (`srwz-ps2`)
+
+- Every kind of text the script has can be translated, longer strings included, and the whole script at
+  once: the build moves what outgrows its place, on the disc and in memory.
+- The game has only wide letters, 24 pixels to a cell. A build puts a renderer into it that draws Latin,
+  Greek and Cyrillic letters narrow, each at its own width, from `dejavu-condensed`, and what that lacks
+  from `unifont`: ASCII and 73 letters more in one pack. In a string that has Chinese, Japanese or Korean,
+  only ASCII and what the game's font lacks are drawn so. A narrow letter takes one byte, and a wide
+  character two. The renderer is put in only when a changed string needs it. Numbers and names the game
+  itself writes come out narrow too.
+- In dialogue the first line is who speaks, when the second opens with a quote or a bracket; three lines
+  show below it. Lines are fitted to 504 pixels in a scene, about 55 letters of English, and to 424 over the
+  map, about 50. A string takes 400 bytes. The answers to a question are a line each, and are never joined
+  or broken.
+- `《term》` in dialogue is a link to the glossary: write the term as the stage's `-info` section has it, or
+  the link finds nothing. `{HERO}`, `{SQUAD}` and the like are names the player can change: they are counted
+  as 5 of the game's own wide characters (6 for the squad, 10 for the hero's full name).
+- A battle line shows 2 lines of 462 pixels, about 50 letters each, and takes 255 bytes. A stage's caption
+  is one line of 552 pixels, a condition 3 lines of 464, the condition of the SR point one line of 494. The
+  window shows 3 lines of victory and 3 of defeat in all, however many conditions there are: keep each to a
+  line. A synopsis has 11 lines of 448 pixels, and a summary on the load screen 3 of 384.
+- The prologue's lines are fitted to 528 pixels, and a string has no more of them than the game's own.
+- Menus, names, help pages and the credits are drawn as written: the build does not know the box of each,
+  and breaks no lines there. Many labels have a number or another label beside them at a fixed place, so
+  write one about as wide as the original, a narrow letter being about half a wide character. Look at the
+  screen.
+- Some strings of `program` have a form to keep, which a note above each in the extracted script gives: the
+  rows of marks for the spirit commands and the terrain (one to three letters for each mark, drawn squeezed
+  in one cell), digits the game counts on from, blanks it draws a picture over. A build refuses one that has
+  lost its form, and says what is missing.
+- Names a saved game keeps have no room to grow: the heroes' names take 7 bytes, the squads' 27.
+- Text that is a picture stays Japanese: the titles of windows, tabs, the library's menu, the banners of a
+  phase. So do the names in the attract demos and the letters offered by the name-entry screen.
+- Start from power-on in the emulator when testing a build: a saved state holds the old program, font and
+  stage.
 
 ### G.O.D pure (`god-ps1`)
 
