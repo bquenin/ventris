@@ -73,6 +73,16 @@ fn wrap_line<'a>(
                 space = None;
             } else {
                 let step = tag_width(name, value);
+                if within
+                    && step > 0
+                    && past(width, step)
+                    && let Some(at) = space
+                {
+                    pieces.push(&line[start..at]);
+                    start = at + 1;
+                    width = after_space;
+                    space = None;
+                }
                 width += step;
                 after_space += step;
             }
@@ -156,6 +166,9 @@ mod tests {
         assert_eq!(wrap_lines("aaa a", &|_| Ok(12), 50, &|_, _| 0, PAGE_TAGS).unwrap(), "aaa a");
         // A line with no space in it is left alone, as without.
         assert_eq!(within("aaaaaaa", 50, 10), "aaaaaaa");
+        // A name that is filled in goes to the next line whole, whatever follows it.
+        let named = |text: &str| wrap_lines_within(text, &|_| Ok(10), 50, &|_, _| 30, PAGE_TAGS).unwrap();
+        assert_eq!((named("aaa {N} b"), named("aa {N} b")), ("aaa\n{N} b".into(), "aa\n{N} b".into()));
         // Without `within`, a space that falls off the end is left out unmeasured.
         let letters = |char: char| if char == ' ' { crate::error::text_error("no space") } else { Ok(10) };
         assert_eq!(wrap_lines("aa bb", &letters, 20, &|_, _| 0, PAGE_TAGS).unwrap(), "aa\nbb");

@@ -20,7 +20,6 @@ Today there are six games, all Japanese releases: Tales of Phantasia for the Sup
 for the PlayStation, Tales of Destiny 2 and Super Robot Wars Z for the PlayStation 2, Ganbare Goemon:
 Tōkai Dōchū Ōedo Tengurigaeshi no Maki for the Nintendo DS, and Warship Gunner 2 Portable for the
 PlayStation Portable. Each has an adapter, the code that lets ventris read and rebuild that one game.
-Super Robot Wars Z can only have its script read so far: a translated copy of it cannot be built yet.
 
 ### Your copy of the game
 

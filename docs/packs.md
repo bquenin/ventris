@@ -110,6 +110,7 @@ They are named for each game by `ventris games`, and `ventris licenses` shows th
 | --- | --- |
 | `unifont` | [GNU Unifont](https://unifoundry.com/unifont/): 16 pixels tall, with a glyph for nearly every character of Unicode |
 | `dejavu-condensed-bold` | DejaVu Sans Condensed Bold, drawn for a cell of 12 by 16 pixels: Latin, Greek and Cyrillic |
+| `dejavu-condensed` | DejaVu Sans Condensed, the regular weight, drawn for a cell of 24 by 24 pixels: Latin, Greek and Cyrillic |
 | `unscii-8` | [Unscii-8](http://viznut.fi/unscii/): 8 by 8 pixels, for text drawn in small tiles |
 
 A font is used once the game's own lacks a character your text uses. A pack that keeps to the game's
@@ -374,6 +375,71 @@ Each game's limits are given by `ventris games`. What follows is what else a pac
   that still does not fit is refused, with the page that is too full.
 - In the lists and the menus, the strings a pack changes share the room they had between them: one may be
   longer where others are shorter.
+
+### Super Robot Wars Z (`srwz-ps2`)
+
+- Every kind of text the script has can be translated, longer strings included, and the whole script at
+  once: the build moves what outgrows its place, on the disc and in memory.
+- The game has only wide letters, 24 pixels to a cell. A build puts a renderer into it that draws Latin, Greek
+  and Cyrillic letters narrow, each at its own width, from `dejavu-condensed`, and what that lacks from
+  `unifont`: ASCII and 73 letters more in one pack. Each letter is the same byte in every build, so that a
+  saved game reads right after an update: 24 alphabets have their letters and punctuation in a fixed table
+  (`ASSIGNED` in `letters.rs`), from Spanish to Greek and Russian. A character that is not of the pack's own
+  language (`©`, `™`, or a letter of another language) may take another byte in a later version of the pack,
+  and a language that is not there, such as Vietnamese, has none fixed: keep such characters out of the names
+  under "a saved game" below. In a string that has Chinese, Japanese or Korean, only ASCII and what the game's
+  font lacks are drawn so. A narrow letter takes one byte, and a wide character two. Numbers and names the game
+  itself writes come out narrow too, once a changed string has a narrow letter.
+- In dialogue the first line is who speaks, when the second opens with a quote or a bracket; three lines
+  show below it. Lines are fitted to 504 pixels in a scene, about 55 letters of English, and to 424 over the
+  map, about 50. A string takes 400 bytes. A question with answers to choose from has as many lines as the
+  game's own, an answer in each of the last, and they are never joined or broken.
+- `{WIDTH:xx}`, `{HEIGHT:xx}`, `{ADVANCE:xx}` and `{LINE_STEP:xx}` set the size of what follows them. The game
+  has them in a few strings of `program`: keep them there, as the strings drawn after one may count on its size.
+  A build refuses them in text whose lines it fits to a box, where the game has none. In any string it refuses a
+  byte written alone, such as `{2E}`, and a value of `00` that the game's own string does not have.
+- `《term》` in dialogue is a link to the glossary: write the term as the stage's `-info` section has it, or the
+  link finds nothing. A build refuses a line whose link does not match, and that includes a line the pack
+  leaves in Japanese when the pack translates the term it links to: translate the two together. `{HERO}`,
+  `{SQUAD}` and the like are names the player can change: they are counted as 5 of the game's own wide
+  characters (6 for the squad, 10 for the hero's full name).
+- A battle line shows 2 lines of 462 pixels, about 50 letters each, and takes 255 bytes. A stage's caption
+  is one line of 552 pixels, a condition 3 lines of 464, the condition of the SR point 3 of 494. The
+  window shows 3 lines of victory and 3 of defeat in all, for the conditions that hold at the time: keep each
+  to a line where you can. A stage's list has those of its later parts too, and only its code says which hold
+  together, so a build does not count them. A synopsis has 11 lines of 448 pixels, and a summary on the load
+  screen 3 of 384.
+- The prologue's lines are fitted to 528 pixels, and a string has no more of them than the game's own.
+- Menus, names, help pages and the credits are drawn as written: the build does not know the box of each,
+  and breaks no lines there. Many labels have a number or another label beside them at a fixed place, so
+  write one about as wide as the original, a narrow letter being about half a wide character. Look at the
+  screen.
+- Some strings of `program` have a form to keep, which a note above each in the extracted script gives: the
+  rows of marks for the spirit commands and the terrain (one to three letters for each mark, drawn squeezed
+  in one cell), digits the game counts on from, blanks it draws a picture over. A build refuses one that has
+  lost its form, and says what is missing.
+- A saved game keeps some names as they were when it was made: the heroes', and that of every squad. The
+  heroes' take 7 bytes, and the names in `squads` 22, as do those a stage gives a squad in its `-info`. The
+  game also names a squad after its pilot or its unit, or takes the name from the map (`map-squads`): these
+  may be longer, and are then kept outside the save, under a number that is the same in every version of a
+  pack. So a squad named so shows the pack's present text, and one whose name is in the save itself the text
+  it had, until the player forms the squad again. A name that a later version of the pack no longer has shows as
+  the game's own. The game as it was made, which is also what a pack that changes nothing builds, knows no such
+  numbers: a save made with a translated copy may show the names of some squads wrongly there.
+- A letter in a save that no string of the pack has any more has no glyph of its own in the build. It may show as
+  another letter or mark (`é` as `e`, `Ж` as `Ñ`) or as a blank. A build cannot have every letter: each takes a
+  place the game needs for its own characters.
+- `program.3387664` and `program.3388304` are the titles of the saves in the console's own browser, which has
+  wide characters only: 19 at most, the first 11 on one line and the rest on the next. ASCII letters are made
+  wide, and letters with accents are refused.
+- Text that is a picture stays Japanese: the titles of windows, tabs, the library's menu, the banners of a
+  phase. So do the names in the attract demos and the letters offered by the name-entry screen.
+- Longer strings of the menus, lists and summaries, and the narrow letters, are kept in memory the game
+  otherwise hands out. A build may take 1,048,576 bytes of it: its summary says how many it takes, and one
+  that takes more is refused, with how many too many. A test pack that changed every string, 1.3 times as
+  long as English is expected to be, took 225,536, so a full translation has room to spare.
+- Start from power-on in the emulator when testing a build: a saved state holds the old program, font and
+  stage.
 
 ### G.O.D pure (`god-ps1`)
 

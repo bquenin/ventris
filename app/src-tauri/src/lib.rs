@@ -554,9 +554,7 @@ mod tests {
         let listed = games();
         let ids: Vec<&str> = listed.iter().map(|game| game.id).collect();
         assert_eq!(ids, ["top-sfc", "tod2-ps2", "srwz-ps2", "goemon-nds", "god-ps1", "wg2p-psp"]);
-        // A game that can only be extracted so far is listed too, with nothing a pack can change.
-        let extract_only = &listed[2];
-        assert_eq!((extract_only.platform, extract_only.can_insert), ("PlayStation 2", false));
+        assert_eq!((listed[2].platform, listed[2].can_insert), ("PlayStation 2", true));
         assert_eq!((listed[3].platform, listed[3].can_insert), ("Nintendo DS", true));
         let last = &listed[1];
         assert_eq!((last.platform, last.source_language, last.can_insert), ("PlayStation 2", "ja", true));

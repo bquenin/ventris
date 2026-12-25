@@ -224,4 +224,5 @@ Lists the fonts built into the program, with the terms each is passed on under. 
 | --- | --- |
 | `unifont` | [GNU Unifont](https://unifoundry.com/unifont/): 16 pixels tall, with a glyph for nearly every character of Unicode |
 | `dejavu-condensed-bold` | DejaVu Sans Condensed Bold, drawn for a cell of 12 by 16 pixels: Latin, Greek and Cyrillic |
+| `dejavu-condensed` | DejaVu Sans Condensed, the regular weight, drawn for a cell of 24 by 24 pixels: Latin, Greek and Cyrillic |
 | `unscii-8` | [Unscii-8](http://viznut.fi/unscii/): 8 by 8 pixels, for text drawn in small tiles |
