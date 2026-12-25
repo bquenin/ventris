@@ -752,8 +752,9 @@ fn a_build_says_which_strings_do_not_fit_and_why() {
     set("battle_267", 13_611, "{34}{40}ああああああああああ");
     set("stg_010", 17_696, "{ADVANCE:40}Geraba\n\"ああああああああああ\"");
     set("program", 3_368_456, "OK{2E}and more");
-    // A tag whose value is the byte that ends a string, where the game's own string has it, and where not.
-    set("program", 3_390_176, "{31:00}Normal play, new or repeat");
+    // A tag whose value is the byte that ends a string, where the game's own string has it, though written with
+    // a space, and where not.
+    set("program", 3_390_176, "{31: 00}Normal play, new or repeat");
     set("program", 3_390_864, "{31:00}Back");
     // The SR point's condition; a squad's name that a stage's own command gives; a glossary term, whose
     // lines stay as they are; a question with one answer of its two.

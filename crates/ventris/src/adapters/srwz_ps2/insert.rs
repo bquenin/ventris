@@ -491,12 +491,20 @@ fn one_size(text: &str) -> std::result::Result<(), String> {
 /// that takes the character after it for its value. A value of zero is the byte that ends a string wherever
 /// the game copies one; only the strings that have such a tag themselves are known to be read past it.
 fn wrong_tag(text: &str, own: &str) -> Option<String> {
+    // A value may be written with spaces between its bytes.
+    let value_of = |value: Option<&str>| value.and_then(from_hex);
+    let own_has = |name: &str, bytes: &[u8]| {
+        tokens(own).iter().any(|token| match token {
+            Token::Tag { name: tag, value, .. } => *tag == name && value_of(*value).as_deref() == Some(bytes),
+            Token::Char(_) => false,
+        })
+    };
     tokens(text).into_iter().find_map(|token| match token {
         Token::Tag { raw, name, value: None } if name.len() == 2 && u8::from_str_radix(name, 16).is_ok() => {
             Some(format!("has the tag {raw}, a byte alone, which none of the game's own text has: take it out"))
         }
-        Token::Tag { raw, value: Some(value), .. }
-            if from_hex(value).is_some_and(|bytes| bytes.contains(&0)) && !own.contains(raw) =>
+        Token::Tag { raw, name, value: Some(value) }
+            if from_hex(value).is_some_and(|bytes| bytes.contains(&0) && !own_has(name, &bytes)) =>
         {
             Some(format!("has {raw}, whose zero byte ends the string: take it out"))
         }
