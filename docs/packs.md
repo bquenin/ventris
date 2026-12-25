@@ -377,34 +377,45 @@ Each game's limits are given by `ventris games`. What follows is what else a pac
 
 ### G.O.D pure (`god-ps1`)
 
-- Three kinds of text can be changed: the dialogue, in the sections `096` to `188`, one for each area of the
+- Four kinds of text can be changed: the dialogue, in the sections `096` to `188`, one for each area of the
   game; the program's own text, in `program` (shops, help pages, the names of items, monsters and places,
-  battle messages); and the labels of the menus, in `menu`. Section `battle` can be extracted and read, and a
-  pack that changes it is refused. It is what the bosses say in battle, and the messages that take the place
-  of the battle's own when such a battle starts, is won or is lost; it is shown in the battle's window, 4
-  lines of 18 smaller cells, where the game goes on to the next line by itself when a line is full.
+  battle messages); the labels of the menus, in `menu`; and what the bosses say in battle, in `battle`, with
+  the messages that take the place of the battle's own when such a battle starts, is won, or ends with
+  neither side beaten.
 - The window shows 4 lines of 224 pixels; a kana, kanji or mark of the game's own font is 14 pixels wide, so
   a line of Japanese holds 16. After `{SAY}`, which starts a spoken line and draws its 「, the lines that
   follow start under its first character, 14 pixels in, so a spoken line has 210. Changed lines are broken at
   spaces to fit, and a `{WAIT}` is put in where the window would fill; the window then scrolls one line at a
   time, so the end of the last page stays in view above the new one. A name the game fills in is counted as
-  6 cells of 14 pixels, a number as 6 and a word as 8. A word wider than a line is refused.
+  6 cells of 14 pixels, a number as 6 and a word as 8, and a line with one in it is kept short of the window's
+  edge, since a shorter one would bring the next line up onto it: with no space to break at, it ends before
+  its last kana or kanji, or is refused. A word wider than a line is refused.
+- What the bosses say is shown in the battle's window, whose font is smaller: 4 lines of 216 pixels, 204 in a
+  spoken line, with a kana or kanji 12 pixels wide and a name counted as 6 cells of 12. The letters are the
+  same, so a line holds about 34. Lines are broken and `{WAIT}`s put in as in the dialogue. The window closes
+  as soon as a string ends: keep the `{WAIT}`, `{HOLD}` or `{PAUSE:..}` the game's own string ends with, and
+  the line break at the end of a string that a question (はい or いいえ) follows. A string may be longer than
+  the game's own. Each battle's strings are written as one piece, and the battles a pack changes share the
+  room they had, 11,004 bytes if it changes every one; when that is not enough they go on into the room the
+  strings of `program` leave, and a build that finds no place says which battles need how many bytes.
+  The game keeps 48 bytes for the message of a battle won, and writes the messages that follow it over the
+  rest: a message a pack changes is shown whole whatever its length, and one it leaves alone as it always was.
 - Latin letters, digits, spaces and punctuation are drawn **each at its own width**, by a renderer the build
   puts into the game: Unifont's ink and a pixel more, from 2 to 9 pixels, and 4 for a space, so a line holds
   about 35 letters. Each character a pack writes that the game's font lacks and `unifont` (or the fonts the
-  pack names) draws 8 pixels wide, accented letters included, is drawn once into both of the game's fonts:
-  the one of 16 pixels the dialogue's window uses, and the one of 12 by 11 the battle's window and the menus'
-  screens use, at the same width. This holds for the dialogue and the program's text. The party's names are
-  written a character to a cell, and drawn narrow where the game puts one into a string (see below). The
-  characters take the cells of kanji that no string the pack leaves as it is uses: 238 when a pack changes
-  little, most of the font's 1,516 kanji in a full translation; a pack needs about a hundred, and one that
-  needs more cells than there are, or more than 240 such characters, is refused. Such a letter takes **one byte**, in a run that a byte starts, so a run takes
-  one more; a line break or a tag ends a run. The bytes a run's characters leave over (156 when a pack writes
-  84 such characters) each stand for **two characters**, the pairs that save the most bytes in the pack's own
-  text, chosen at each build: the game draws such a byte as it draws the two letters, so a line is measured,
-  broken and drawn exactly as without them, and only the bytes are fewer. The game's own text, and what the
-  pack leaves Japanese, is drawn as before, but for a name or a number the game puts into it, which is
-  drawn narrow (see below).
+  pack names) draws 8 pixels wide, accented letters included, is drawn once into both of the game's fonts: the
+  one of 16 pixels the dialogue's window uses, and the one of 12 by 11 the battle's window and the menus'
+  screens use, at the same width. This holds for the dialogue, the program's text and the bosses' speeches.
+  The party's names are written a character to a cell, and drawn narrow where the game puts one into a string
+  (see below). The characters take the cells of kanji that no string the pack leaves as it is uses: 238 when a
+  pack changes little, most of the font's 1,516 kanji in a full translation; a pack needs about a hundred, and
+  one that needs more cells than there are, or more than 240 such characters, is refused. Such a letter takes
+  **one byte**, in a run that a byte starts, so a run takes one more; a line break or a tag ends a run. The
+  bytes a run's characters leave over (156 when a pack writes 84 such characters) each stand for **two
+  characters**, the pairs that save the most bytes in the pack's own text, chosen at each build: the game
+  draws such a byte as it draws the two letters, so a line is measured, broken and drawn exactly as without
+  them, and only the bytes are fewer. The game's own text, and what the pack leaves Japanese, is drawn as
+  before, but for a name or a number the game puts into it, which is drawn narrow (see below).
 - With the build option `full-width` (`--option full-width`, or `options = ["full-width"]` under
   `[build]` in `pack.toml`), every character takes a cell, as in the game's own text: Latin letters,
   digits and punctuation are drawn with the game's full-width glyphs, a space is its blank cell, and

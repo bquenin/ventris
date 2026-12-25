@@ -76,9 +76,12 @@
 //!
 //! The battles' scripts, from $98128 of the file to $9AC23, which a table at $98048 lists, hold what
 //! the bosses say in battle, written as the dialogue is among commands of their own. They are read
-//! in `battle`, as section `battle`, and are in none of the stretches above. Not covered yet: the
-//! pieces of text that follow some strings, which nothing points at (see `rooms`), are not strings
-//! of the section, so a pack cannot change them yet; they move with the string before them.
+//! and written back in `battle`, as section `battle`, and are in none of the stretches above; what
+//! the strings a pack changes leave of their room (`Written::left`) is there for the scripts.
+//!
+//! Not covered yet: the pieces of text that follow some strings, which nothing points at (see
+//! `rooms`), are not strings of the section, so a pack cannot change them yet; they move with the
+//! string before them.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
@@ -738,6 +741,9 @@ pub struct Written {
     /// The bytes the strings that moved take, and the room they had between them.
     pub used: usize,
     pub room: usize,
+    /// The pieces of that room that nothing was written in, as offsets in the file: zero bytes now,
+    /// which the scripts of the battles may take (see `battle::write_scripts`).
+    pub left: Vec<Range<usize>>,
 }
 
 /// A string waiting for its place: its offset, its new bytes, and the offsets it may be put at.
@@ -903,6 +909,7 @@ pub fn write_strings(
     }
     written.room = needs.iter().map(|need| need.1).sum();
     written.used = needs.iter().map(|need| need.2).sum();
+    written.left = stretches.clone();
     let mut areas: Vec<(usize, Vec<u8>)> =
         stretches.iter().map(|stretch| (stretch.start, vec![0; stretch.len()])).collect();
     for (members, _) in &groups {
@@ -911,6 +918,7 @@ pub fn write_strings(
         let (start, area) = areas.iter_mut().rev().find(|(start, _)| *start <= place).expect("a place is in a stretch");
         let bytes = [data, &[0], &rooms[&offset].tail].concat();
         area[place - *start..place - *start + bytes.len()].copy_from_slice(&bytes);
+        take(&mut written.left, place..place + bytes.len());
         written.once += members.len() - 1;
         for member in members {
             let offset = moving[*member].0;
@@ -932,6 +940,35 @@ pub fn write_strings(
     written.patches.extend(areas);
     written.patches.sort();
     Ok(written)
+}
+
+/// The strings of section `program` a pack leaves as they are that the game keeps more than one copy
+/// of, each as its own bytes: written back with `write_strings` as if the pack changed them, they are
+/// written once, and leave the room of the other copies for the scripts of the battles (see
+/// `battle`). Only those are taken that can move, with no text after them that would go along.
+pub fn repeated(
+    strings: &BTreeMap<u32, Vec<u8>>,
+    rooms: &BTreeMap<u32, Room>,
+    changed: &BTreeMap<u32, Vec<u8>>,
+) -> BTreeMap<u32, Vec<u8>> {
+    let mut copies: BTreeMap<&[u8], Vec<u32>> = BTreeMap::new();
+    for (offset, data) in strings.iter().filter(|(offset, _)| !changed.contains_key(offset)) {
+        let room = &rooms[offset];
+        if room.reached.is_some() && room.tail.is_empty() && room.inside.is_none() {
+            copies.entry(data).or_default().push(*offset);
+        }
+    }
+    let several = copies.into_iter().filter(|(_, offsets)| offsets.len() > 1);
+    several.flat_map(|(data, offsets)| offsets.into_iter().map(|offset| (offset, data.to_vec()))).collect()
+}
+
+/// Take `used` out of the pieces of free room, one of which holds it.
+fn take(pieces: &mut Vec<Range<usize>>, used: Range<usize>) {
+    if let Some(index) = pieces.iter().position(|piece| piece.start <= used.start && used.end <= piece.end) {
+        let piece = pieces[index].clone();
+        let kept = [piece.start..used.start, used.end..piece.end].into_iter().filter(|kept| !kept.is_empty());
+        pieces.splice(index..index + 1, kept);
+    }
 }
 
 /// How many bytes the label of the small font at `start` may take, its zero byte left out: its own,

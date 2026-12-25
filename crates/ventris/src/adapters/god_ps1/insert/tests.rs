@@ -29,7 +29,7 @@ fn written(text: &str, wrapping: bool) -> Result<Vec<u8>> {
     let text = if wrapping { wrap(text)? } else { text.to_string() };
     let none = HashMap::new();
     let writing = Writing { codes: &codes, drawn: &none, renderer: None };
-    fit(&encode_text(&text, &writing)?, &writing, wrapping)
+    fit(&encode_text(&text, &writing)?, &writing, wrapping, &DIALOGUE)
 }
 
 /// A changed string's text broken at spaces to the window, a character to a cell.
@@ -41,7 +41,7 @@ fn wrap(text: &str) -> Result<String> {
 fn wrap_to(text: &str, columns: usize) -> Result<String> {
     let (codes, none) = (codes(), HashMap::new());
     let writing = Writing { codes: &codes, drawn: &none, renderer: None };
-    super::wrap_to(text, columns * vwf::LARGE, LINE_CELLS, &writing, Face::Large)
+    super::wrap_to(text, columns * vwf::LARGE, LINE_CELLS, &writing, Face::Large, false)
 }
 
 /// What the game would show of a string written for it, as lines: `|` where it waits, `>` where it
@@ -440,15 +440,12 @@ fn build_puts_a_longer_line_in_and_moves_its_area_when_it_grows() {
         assert!(text["096"][&109].len() > 6000 && text["097"][&4].len() > 6000);
         assert_eq!((&text["096"][&110], &text["097"][&3]), (&original["096"][&110], &original["097"][&3]));
     }
-    // Too large for the heap, and the bosses' speeches in battle: refused, and nothing written.
+    // Too large for the heap: refused, and nothing written.
     fs::remove_file(&out).unwrap();
     let huge = format!("{{SAY}}{}{{/SAY}}", "日".repeat(200_000));
     let refused = build(disc, &pack_of(&[(109, &huge)]), &out, &BuildOptions::default()).err().unwrap().to_string();
     assert!(refused.starts_with("area 096: going into it from area 097, the game would need "), "{refused}");
     assert!(refused.ends_with(" bytes more of its heap than it has room for: shorten some of its changed lines"));
-    let speech = Pack::of(Script::from([("battle".to_string(), BTreeMap::from([(0x9_812A, "x".to_string())]))]));
-    let refused = build(disc, &speech, &out, &BuildOptions::default()).err().unwrap().to_string();
-    assert!(refused.starts_with("the pack changes what the bosses say in battle (battle.622890)"), "{refused}");
     assert!(!out.exists());
 }
 
@@ -725,7 +722,7 @@ fn pairs_are_put_in_the_runs_of_a_string_laid_out_a_byte_a_character() {
     let letter = ('a'..='z').find(|char| width(*char) >= 4 && WINDOW_WIDTH.is_multiple_of(width(*char))).unwrap();
     let full = letter.to_string().repeat(WINDOW_WIDTH / width(letter));
     let text = format!("{full}\nthe then{{NAME:19}}the あ the");
-    let data = fit(&encode_text(&text, &writing).unwrap(), &writing, true).unwrap();
+    let data = fit(&encode_text(&text, &writing).unwrap(), &writing, true, &DIALOGUE).unwrap();
     let runs: Vec<Vec<u8>> = run_stretches(&data, &writing).into_iter().map(|run| data[run].to_vec()).collect();
     let the = [byte('t'), byte('h'), byte('e')];
     assert_eq!(runs.len(), 3, "{runs:02X?}");
@@ -760,14 +757,17 @@ fn a_program_string_read_from_inside_is_not_paired() {
     assert!(refused.contains("the rest must stay as it is"), "{refused}");
     // So only the first is paired, and both are written.
     let mut changed = BTreeMap::from([(0x100, letters.clone()), (0x200, inside.clone())]);
-    let pairs = put_pairs(&mut BTreeMap::new(), &mut changed, &rooms, &writing, &renderer);
+    let mut speeches = BTreeMap::from([(0x300, letters.clone())]);
+    let pairs = put_pairs(&mut BTreeMap::new(), &mut changed, &mut speeches, &rooms, &writing, &renderer);
     assert!(!pairs.is_empty());
     assert!(changed[&0x100].len() < letters.len(), "{:02X?}", changed[&0x100]);
     assert_eq!(changed[&0x200], inside);
+    // What a boss says is found by reading its script, and is paired as any other.
+    assert_eq!(speeches[&0x300], changed[&0x100]);
     assert!(program_text::write_strings(&[], &rooms, &changed).is_ok());
     // Its runs are not counted for the pairs either: alone, it gives none.
     let mut alone = BTreeMap::from([(0x200, inside.clone())]);
-    assert_eq!(put_pairs(&mut BTreeMap::new(), &mut alone, &rooms, &writing, &renderer).len(), 0);
+    assert_eq!(put_pairs(&mut BTreeMap::new(), &mut alone, &mut BTreeMap::new(), &rooms, &writing, &renderer).len(), 0);
     assert_eq!(alone[&0x200], inside);
 }
 
@@ -784,7 +784,7 @@ fn a_line_break_left_out_after_a_run_does_not_end_it() {
     let (run, a) =
         ([&[vwf::RUN][..], &vec![renderer.byte(letter).unwrap(); count]].concat(), renderer.byte('a').unwrap());
     for wrapping in [true, false] {
-        let laid = |text: &str| fit(&encode_text(text, &writing).unwrap(), &writing, wrapping).unwrap();
+        let laid = |text: &str| fit(&encode_text(text, &writing).unwrap(), &writing, wrapping, &DIALOGUE).unwrap();
         // The next line starts with a letter: the run goes on, and the letter is read in it.
         let data = laid(&format!("{full}\na"));
         assert_eq!(data, [&run[..], &[a]].concat());
@@ -805,7 +805,7 @@ fn a_wait_put_inside_a_run_starts_the_run_again_after_it() {
     let width = |char: char| renderer.width(char).unwrap();
     let letter = ('a'..='z').find(|char| WINDOW_WIDTH.is_multiple_of(width(*char))).unwrap();
     let text = letter.to_string().repeat(WINDOW_WIDTH / width(letter) * (ROWS + 1));
-    let data = fit(&encode_text(&text, &writing).unwrap(), &writing, true).unwrap();
+    let data = fit(&encode_text(&text, &writing).unwrap(), &writing, true, &DIALOGUE).unwrap();
     assert!(data.contains(&0x0B), "{data:02X?}");
     let code = renderer.code(letter).unwrap();
     let read = pieces(&data, &writing);
@@ -831,7 +831,7 @@ fn a_wait_put_before_what_is_not_a_letter_of_a_run_starts_no_run() {
         full.to_string().repeat(WINDOW_WIDTH / width(full) * (ROWS - 1)),
         short.to_string().repeat((WINDOW_WIDTH - vwf::LARGE) / width(short))
     );
-    let data = fit(&encode_text(&text, &writing).unwrap(), &writing, true).unwrap();
+    let data = fit(&encode_text(&text, &writing).unwrap(), &writing, true, &DIALOGUE).unwrap();
     let wait = data.iter().position(|byte| *byte == 0x0B).unwrap();
     assert_eq!(data[wait + 1], 0x0E, "{data:02X?}");
     // The letter after it starts a run of its own.
@@ -844,7 +844,7 @@ fn lines_are_broken_where_the_next_word_would_run_past_the_window() {
     let writing = Writing { codes: &codes, drawn: &none, renderer: Some(&renderer) };
     let text = "Oh my, are you still half asleep? You were so excited you couldn't sleep, weren't you?";
     for (wrapped, limit) in [(text.to_string(), WINDOW_WIDTH), (format!("{{SAY}}{text}{{/SAY}}"), WINDOW_WIDTH - 14)] {
-        let broken = super::wrap(&wrapped, &writing).unwrap();
+        let broken = super::wrap(&wrapped, &writing, &DIALOGUE).unwrap();
         let lines: Vec<&str> = broken.trim_start_matches("{SAY}").trim_end_matches("{/SAY}").split('\n').collect();
         assert!(lines.len() > 1, "{broken}");
         for (line, next) in lines.iter().zip(&lines[1..]) {
@@ -853,20 +853,20 @@ fn lines_are_broken_where_the_next_word_would_run_past_the_window() {
             let first = next.split(' ').next().unwrap();
             assert!(width_of(&format!("{line} {first}"), &renderer) > limit, "{line} | {first}");
         }
-        assert!(fit(&encode_text(&broken, &writing).unwrap(), &writing, true).is_ok());
+        assert!(fit(&encode_text(&broken, &writing).unwrap(), &writing, true, &DIALOGUE).is_ok());
     }
     // A line holds about 35 letters, where it held 16 characters a cell each.
-    let line = super::wrap(text, &writing).unwrap();
+    let line = super::wrap(text, &writing, &DIALOGUE).unwrap();
     assert!(line.split('\n').next().unwrap().chars().count() > 30, "{line}");
     // A word wider than the window is refused, as no line break helps it.
     // (Of a letter whose width does not divide the window's: a line that ends at its edge exactly
     // is one the game starts the next of itself, mid-word, as it does with its own text.)
     let letter = ('a'..='z').find(|char| !WINDOW_WIDTH.is_multiple_of(renderer.width(*char).unwrap())).unwrap();
     let long = letter.to_string().repeat(60);
-    let refused = fit(&encode_text(&long, &writing).unwrap(), &writing, true).unwrap_err().to_string();
+    let refused = fit(&encode_text(&long, &writing).unwrap(), &writing, true, &DIALOGUE).unwrap_err().to_string();
     assert!(refused.starts_with("broken at spaces, its line 1 is still wider than the window, 224 pixels"));
     // A spoken line that starts after other text indents its next lines under its first character.
-    let late = super::wrap(&format!("　{{SAY}}{text}{{/SAY}}"), &writing).unwrap();
+    let late = super::wrap(&format!("　{{SAY}}{text}{{/SAY}}"), &writing, &DIALOGUE).unwrap();
     let second = late.split('\n').nth(1).unwrap();
     assert!(width_of(second, &renderer) <= WINDOW_WIDTH - 28, "{late}");
 }
@@ -881,18 +881,18 @@ fn a_line_is_broken_where_its_cells_run_out_and_a_spoken_line_moved_down_is_meas
         (' '..='~').filter(|char| !matches!(char, ' ' | '{' | '}')).min_by_key(|char| renderer.width(*char)).unwrap();
     assert!(renderer.width(narrow).unwrap() * (LINE_CELLS + 1) + renderer.width(' ').unwrap() <= WINDOW_WIDTH);
     let (first, second) = (narrow.to_string().repeat(LINE_CELLS / 2 + 1), narrow.to_string().repeat(LINE_CELLS / 2));
-    let broken = super::wrap(&format!("{first} {second}"), &writing).unwrap();
+    let broken = super::wrap(&format!("{first} {second}"), &writing, &DIALOGUE).unwrap();
     assert_eq!(broken, format!("{first}\n{second}"));
-    assert!(fit(&encode_text(&broken, &writing).unwrap(), &writing, true).is_ok());
+    assert!(fit(&encode_text(&broken, &writing).unwrap(), &writing, true, &DIALOGUE).is_ok());
     // A spoken line that starts after the space the line is broken at draws its 「 at the start of
     // the next line, and its own lines start under its first character from there.
     let text = "AAAAAAAAAA {SAY}AAAAAA AAAAAAA{/SAY}";
     assert_eq!(wrap(text).unwrap(), "AAAAAAAAAA\n{SAY}AAAAAA AAAAAAA{/SAY}");
     // A 「 that would run past the window's edge starts the next line too, whatever follows it.
     let kana = "あ".repeat(WINDOW_WIDTH / vwf::LARGE - 1);
-    let broken = super::wrap(&format!("{kana} {{SAY}} b{{/SAY}}"), &writing).unwrap();
+    let broken = super::wrap(&format!("{kana} {{SAY}} b{{/SAY}}"), &writing, &DIALOGUE).unwrap();
     assert_eq!(broken, format!("{kana}\n{{SAY}} b{{/SAY}}"));
-    assert!(fit(&encode_text(&broken, &writing).unwrap(), &writing, true).is_ok());
+    assert!(fit(&encode_text(&broken, &writing).unwrap(), &writing, true, &DIALOGUE).is_ok());
 }
 
 #[test]
@@ -994,6 +994,7 @@ fn the_cells_the_renderer_takes_are_kanji_no_string_left_as_it_is_uses() {
         battle: &battle,
         dialogue,
         program_strings: BTreeSet::new(),
+        battle_strings: BTreeSet::new(),
     };
     // With nothing changed, the kanji no text of the game uses: none of its other characters.
     let unused = free_cells(&file, &kept(BTreeSet::new()), &[], codes);
@@ -1134,5 +1135,176 @@ fn more_characters_than_a_run_has_bytes_for_are_refused() {
         ('\u{0100}'..='\u{017F}').chain('\u{0391}'..='\u{03A1}').chain('\u{0410}'..='\u{047F}').collect();
     let refused = build(disc, &pack_of(&[(109, &many)]), &out, &BuildOptions::default()).err().unwrap().to_string();
     assert!(refused.contains("a run of them has a byte for 240"), "{refused}");
+    assert!(!out.exists());
+}
+
+#[test]
+fn a_boss_s_speech_is_fitted_to_the_battle_s_window() {
+    let (codes, none, renderer) = (codes(), HashMap::new(), renderer());
+    let writing = Writing { codes: &codes, drawn: &none, renderer: Some(&renderer) };
+    let laid = |text: &str, wrapping: bool| fit(&encode_text(text, &writing)?, &writing, wrapping, &BATTLE);
+    // 18 cells of the small font a line, and 17 in a spoken one: a line that fills the window needs no
+    // line break, and one more character is a line too long.
+    let kana = |count: usize| "あ".repeat(count);
+    assert_eq!(laid(&format!("{}\nあ", kana(18)), false).unwrap(), vec![0xA2; 19]);
+    assert_eq!(laid(&format!("{}\nあ", kana(17)), false).unwrap()[17..], [0x0D, 0xA2]);
+    let refused = laid(&kana(19), false).unwrap_err().to_string();
+    assert!(refused.starts_with("its line 1 is wider than the window, 216 pixels, 204 in a spoken line"), "{refused}");
+    assert!(laid(&format!("{{SAY}}{}\nあ{{/SAY}}", kana(17)), false).is_ok());
+    // A wait along a line is where the game's own speeches break one that fills the window.
+    assert!(laid(&format!("{}{{HOLD}}あ", kana(18)), false).is_ok());
+    // Its letters are measured in the small font, and its lines broken at the window's edge.
+    let text = "I am our very memory, handed down from ages long past. I remember that day clearly...";
+    let broken = super::wrap(text, &writing, &BATTLE).unwrap();
+    let lines: Vec<&str> = broken.split('\n').collect();
+    for (line, next) in lines.iter().zip(&lines[1..]) {
+        let small = |text: &str| text.chars().map(|char| writing.width(char, Face::Small)).sum::<usize>();
+        assert!(small(line) <= 216 && small(&format!("{line} {}", next.split(' ').next().unwrap())) > 216, "{broken}");
+    }
+    assert!(laid(&broken, true).is_ok());
+}
+
+#[test]
+fn a_line_with_a_name_never_counts_on_the_name_to_fill_it() {
+    let (codes, none, renderer) = (codes(), HashMap::new(), renderer());
+    let writing = Writing { codes: &codes, drawn: &none, renderer: Some(&renderer) };
+    // A name of 6 cells, the most, and 12 kana or, in the dialogue's window, 10 fill the window: with a
+    // shorter name the game would not start the next line there, so the line is broken a word sooner,
+    // with a line break written.
+    let space = |face| writing.width(' ', face);
+    for (window, count) in [(BATTLE, 7), (DIALOGUE, 5)] {
+        let (first, second) = (format!("{{NAME:19}}{}", "あ".repeat(5)), "あ".repeat(count));
+        let wide = Window { width: window.width + space(window.face), ..window };
+        let written = super::wrap(&format!("{first} {second} い"), &writing, &wide).unwrap();
+        assert_eq!(written, format!("{first}\n{second} い"));
+    }
+    // Without a name, a line may fill the window.
+    let full = format!("{} {}", "あ".repeat(11), "あ".repeat(7));
+    let wide = Window { width: BATTLE.width + space(Face::Small), ..BATTLE };
+    assert_eq!(super::wrap(&format!("{full} い"), &writing, &wide).unwrap(), format!("{full}\nい"));
+}
+
+#[test]
+fn a_line_with_a_name_and_no_space_is_split_or_refused() {
+    let (codes, none, renderer) = (codes(), HashMap::new(), renderer());
+    for renderer in [None, Some(&renderer)] {
+        let writing = Writing { codes: &codes, drawn: &none, renderer };
+        let wrapped = |text: &str| super::wrap(text, &writing, &BATTLE).unwrap();
+        let laid = |text: &str, wrapping: bool| {
+            let text = if wrapping { wrapped(text) } else { text.to_string() };
+            fit(&encode_text(&text, &writing)?, &writing, wrapping, &BATTLE)
+        };
+        let kana = |count: usize| "あ".repeat(count);
+        // A name of 6 cells and 12 kana fill the 18 cells: the line ends before the last kana, and both
+        // line breaks are written, so that no shorter name brings two lines together.
+        let line = |count: usize, rest: &str| format!("{{NAME:19}}{}{rest}", kana(count));
+        assert_eq!(wrapped(&line(12, "\nい{WAIT}")), line(11, "\nあ\nい{WAIT}"));
+        let written = laid(&line(12, "\nあ{WAIT}"), true).unwrap();
+        assert_eq!(written, [&[0x0C, 0x19][..], &[0xA2; 11], &[0x0D, 0xA2, 0x0D, 0xA2, 0x0B]].concat());
+        // A mark stays with the kana before it, and a line one cell shorter is left as it is.
+        assert_eq!(wrapped(&line(11, "。\nい{WAIT}")), line(10, "\nあ。\nい{WAIT}"));
+        assert_eq!(wrapped(&line(11, "\nい{WAIT}")), line(11, "\nい{WAIT}"));
+        // Broken at a space first, and what moved down split in its turn.
+        assert_eq!(wrapped(&format!("あ {}", line(12, "\nい"))), format!("あ\n{}", line(11, "\nあ\nい")));
+        // In a spoken line, whose lines start a cell in.
+        assert_eq!(
+            wrapped(&format!("{{SAY}}{}", line(11, "\nい{/SAY}"))),
+            format!("{{SAY}}{}", line(10, "\nあ\nい{/SAY}"))
+        );
+        // Where nothing may break it, or wrapping is off, it is refused if a line comes after it.
+        let refused = |text: &str, wrapping: bool| laid(text, wrapping).unwrap_err().to_string();
+        let marks = format!("{{NAME:19}}{}", "。".repeat(12));
+        for (text, wrapping) in [(format!("{marks}\nあ"), true), (format!("{marks}{{WAIT}}あ"), true)] {
+            let refused = refused(&text, wrapping);
+            assert!(refused.starts_with("its line 1 fills the window, 216 pixels") && refused.contains("shorten it"));
+        }
+        for text in [line(12, "\nあ{WAIT}"), line(12, "{WAIT}あ"), line(12, "{HOLD}あ")] {
+            assert!(refused(&text, false).ends_with("would go on along it: break it sooner"), "{text}");
+        }
+        // Nothing after it to go on along it, or the window cleared before what is.
+        for text in [line(12, "{WAIT}"), line(12, "{HOLD}"), line(12, "{WAIT}{CLEAR}あ")] {
+            assert!(laid(&text, false).is_ok(), "{text}");
+        }
+        // A line that fills the window with no name in it is as it was.
+        assert_eq!(wrapped(&format!("{}\nあ", kana(18))), format!("{}\nあ", kana(18)));
+        assert_eq!(laid(&format!("{}\nあ", kana(18)), true).unwrap(), vec![0xA2; 19]);
+        // Nor does a character written as a tag keep a line short: it is always as wide.
+        for tag in ["{K:0136}", "{W:0136}"] {
+            let full = format!("{tag}{}\nあ", kana(17));
+            assert_eq!(wrapped(&full), full);
+        }
+    }
+}
+
+/// A pack of what the bosses say.
+fn battle_pack(strings: &[(u32, &str)]) -> Pack {
+    let strings = strings.iter().map(|(number, text)| (*number, text.to_string())).collect();
+    Pack::of(Script::from([("battle".to_string(), strings)]))
+}
+
+#[test]
+fn build_puts_what_the_bosses_say_in() {
+    let Some(image) = game() else { return };
+    let disc = image.ps1_disc().unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let out = folder.path().join("built.bin");
+    let own = battle_text(disc).unwrap();
+    let codes = &program(disc).unwrap().codes;
+    // Every battle's strings through the table, as (battle, when, text).
+    let read = |disc: &Disc| {
+        let file = program_text::program_file(disc).unwrap();
+        let scripts = battle::scripts(&file, codes).unwrap();
+        let strings =
+            scripts.iter().flat_map(|script| script.strings.iter().map(|(at, when)| (script.battle, *at, *when)));
+        let text = |at: usize| {
+            let length = battle::skipped(&file[at..]).unwrap();
+            decode(&file[at..at + length], codes)
+        };
+        strings.map(|(battle, at, when)| (battle, when, text(at))).collect::<Vec<_>>()
+    };
+    let before = read(disc);
+    assert_eq!(before.len(), own.len());
+    let index = |number: u32| own.keys().position(|at| *at == number).unwrap();
+    // The start and the win of battle 200, and a speech of battle 203 far longer than the game's own.
+    let long = format!("{{SAY}}{}{{/SAY}}{{WAIT}}", "ナ".repeat(400));
+    let pack = battle_pack(&[(622890, "ガキ{WAIT}"), (622925, "うっ！{WAIT}"), (623025, &long)]);
+    let built = build(disc, &pack, &out, &full_width()).unwrap();
+    assert!(
+        built.summary[1].starts_with("battle:    3 strings changed in the scripts of 2 battles"),
+        "{:?}",
+        built.summary
+    );
+    {
+        let copy = Disc::open(&out).unwrap();
+        let after = read(&copy);
+        let changed: Vec<usize> = (0..before.len()).filter(|index| before[*index] != after[*index]).collect();
+        assert_eq!(changed, [index(622890), index(622925), index(623025)]);
+        assert_eq!(after[changed[0]].2, "ガキ{WAIT}\n");
+        assert_eq!(after[changed[2]].2.matches('ナ').count(), 400);
+        // The strings of the program are the same ones: where one repeats, it may be another's bytes.
+        let words = |disc: &Disc| (0..8).map(|word| pointed_at(disc, 0x1A40 + 4 * word)).collect::<Vec<_>>();
+        assert_eq!(words(&copy), words(disc));
+        // The game shows the string for a win from the script, and copies it no more, where the script's
+        // address in the table has no high bit: battle 200's, whose string changed, and no other's,
+        // battle 203's, which changed too, among them.
+        assert_eq!(program_word(disc, 0x8004_2BB0), 0x0010_2040);
+        assert_eq!(program_word(&copy, 0x8004_2BB0), 0x0441_0009);
+        // The game's own copy still, for the others: jal $80033388.
+        assert_eq!(program_word(&copy, 0x8004_2BC0), 0x0C00_CCE2);
+        // lui v1, $800E: the address the battle keeps of the script's string; then the same call.
+        assert_eq!((program_word(&copy, 0x8004_31C4), program_word(&copy, 0x8004_31E8)), (0x3C03_800E, 0x0C00_9A07));
+        let table = |index: u32| program_word(&copy, 0x800A_7848 + 4 * index) >> 28;
+        let unmarked: Vec<u32> = (0..battle::SCRIPT_COUNT as u32).filter(|index| table(*index) != 8).collect();
+        assert_eq!(unmarked, [0]);
+    }
+    // A pack that changes no such string leaves the game's own way.
+    build(disc, &battle_pack(&[(622890, "ガキ{WAIT}")]), &out, &full_width()).unwrap();
+    assert_eq!(program_word(&Disc::open(&out).unwrap(), 0x8004_2BD0), 0x0C00_CCE2);
+    // More than there is room for is refused, and nothing written.
+    fs::remove_file(&out).unwrap();
+    let huge = format!("{{SAY}}{}{{/SAY}}{{WAIT}}", "ナ".repeat(40_000));
+    let refused = build(disc, &battle_pack(&[(623025, &huge)]), &out, &full_width()).err().unwrap().to_string();
+    assert!(refused.starts_with("the speeches of some battles found no place: "), "{refused}");
+    assert!(refused.contains("\n  battle 203 (battle.623025 on) needs 4"), "{refused}");
     assert!(!out.exists());
 }

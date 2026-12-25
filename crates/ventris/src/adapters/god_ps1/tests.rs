@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use crate::adapter::declaration_faults;
 
-use super::battle::{ANSWERS, When, read_script};
+use super::battle::{ANSWERS, BattleScript, When, read_script};
 use super::program::{PARTS, SHOP_LINES, text_tail};
 use super::*;
 use crate::platforms::mips;
@@ -42,7 +42,7 @@ fn the_adapter_declares_itself_properly() {
     assert_eq!(ADAPTER.kinds().len(), 4);
     assert!(ADAPTER.can_insert());
     let insertable: Vec<&str> = ADAPTER.kinds().iter().filter(|kind| kind.insert).map(|kind| kind.name).collect();
-    assert_eq!(insertable, ["dialogue", "program", "menu"]);
+    assert_eq!(insertable, ["dialogue", "program", "menu", "battle"]);
 }
 
 #[test]
@@ -180,7 +180,7 @@ fn a_battle_s_script_is_read_command_by_command() {
     assert_eq!(read, Ok((strings, 36)));
     // The strings of the start are read only before the rest: after it, the game stops at them.
     assert_eq!(script("0B 00 01 A2 00 00"), Ok((vec![], 2)));
-    assert_eq!(script("14 A2 00 03 A2 00 00"), Ok((vec![(1, When::Lost), (4, When::AfterFirstRound)], 6)));
+    assert_eq!(script("14 A2 00 03 A2 00 00"), Ok((vec![(1, When::Settled), (4, When::AfterFirstRound)], 6)));
     // $04 is a setting as the battle starts, and where the game stops after it; a question follows
     // only a string of the rest.
     assert_eq!(script("04 0B 00 04 0C A2 00"), Ok((vec![], 3)));
@@ -192,6 +192,80 @@ fn a_battle_s_script_is_read_command_by_command() {
     // A round command whose number is missing is a script cut short, not a stop.
     assert!(script("0C A2 00 07").is_err());
     assert_eq!(script("0C A2 00 07 02 A2 00 00"), Ok((vec![(1, When::Next), (5, When::Round(2))], 7)));
+}
+
+#[test]
+fn a_string_of_a_script_is_skipped_as_the_game_skips_it() {
+    assert_eq!(battle::skipped(&hex("A2 A1 00 A2 00")), Some(2));
+    // The byte after $01 to $0A and $0C goes with it, even a zero; $0F takes one, or two if it is zero.
+    assert_eq!(battle::skipped(&hex("02 00 0A 10 0C 19 00")), Some(6));
+    assert_eq!(battle::skipped(&hex("0F 01 0F 00 14 0B 0D 0E 00")), Some(8));
+    assert_eq!(battle::skipped(&hex("A2 0A 00")), None);
+}
+
+/// Two scripts, for battles 200 and 201, with two bytes no routine reads after the first.
+fn two_scripts() -> (Vec<u8>, Vec<BattleScript>) {
+    let file = hex("01 A2 A2 00 02 A1 00 00 A2 00 03 A2 00 0C A1 00 00");
+    let script = |battle: u32, bytes: std::ops::Range<usize>, end: usize| {
+        let (strings, stop) = read_script(&file, bytes.start, &codes()).unwrap();
+        assert_eq!(stop + 1, bytes.end);
+        BattleScript { battle, bytes, end, strings }
+    };
+    let scripts = vec![script(200, 0..8, 10), script(201, 10..17, 17)];
+    (file, scripts)
+}
+
+/// A file with a battle's patches in it, whatever they say of the table left out.
+fn with_patches(file: &[u8], written: &battle::Written) -> Vec<u8> {
+    let mut file = file.to_vec();
+    for (at, data) in written.patches.iter().filter(|(at, _)| *at < battle::SCRIPTS) {
+        file.resize(file.len().max(at + data.len()), 0);
+        file[*at..at + data.len()].copy_from_slice(data);
+    }
+    file
+}
+
+#[test]
+fn a_changed_script_is_written_whole_where_it_fits_and_its_entry_follows() {
+    let (file, scripts) = two_scripts();
+    let entry = |written: &battle::Written, index: usize| {
+        let at = battle::SCRIPTS + 4 * index;
+        let found = written.patches.iter().find(|(place, _)| *place == at)?;
+        // A script whose string for a win is left as it is keeps the address the game has it at.
+        Some(u32::from_le_bytes(found.1[..].try_into().unwrap()).checked_sub(program::PROGRAM_BASE)? as usize)
+    };
+    let write = |changed: &[(u32, &str)], spare: Option<std::ops::Range<usize>>| {
+        let changed = changed.iter().map(|(at, data)| (*at, hex(data))).collect();
+        battle::write_scripts(&file, &scripts, &changed, spare.as_slice(), &codes()).unwrap()
+    };
+    // Two bytes longer: it takes those no routine reads after it, and stays; the other is untouched.
+    let written = write(&[(1, "A1 A1 A1 A1")], None).unwrap();
+    assert_eq!((written.scripts, written.moved, written.used, written.room), (1, 0, 10, 10));
+    assert_eq!(with_patches(&file, &written), hex("01 A1 A1 A1 A1 00 02 A1 00 00 03 A2 00 0C A1 00 00"));
+    assert_eq!((entry(&written, 0), entry(&written, 1)), (Some(0), None));
+    // Longer than that: it goes to the room the program's strings left, and its table entry with it.
+    let written = write(&[(1, "A1 A1 A1 A1 A1")], Some(40..60)).unwrap();
+    assert_eq!((written.moved, written.used, written.elsewhere), (1, 11, 11));
+    let after = with_patches(&file, &written);
+    let at = entry(&written, 0).unwrap();
+    assert!((40..50).contains(&at) && after[..10].iter().all(|byte| *byte == 0));
+    assert_eq!(read_script(&after, at, &codes()).unwrap().0, [(at + 1, When::Start), (at + 8, When::Won)]);
+    // With no room, it says which battle, and how much there is.
+    let refused = write(&[(1, "A1 A1 A1 A1 A1"), (11, "A1 A1")], None).unwrap_err();
+    assert!(refused.contains("share the room they had between them, 17 bytes here, and 0 bytes more"), "{refused}");
+    assert!(refused.contains("this pack's need 19"), "{refused}");
+    assert!(refused.contains("\n  battle 20"), "{refused}");
+    // A byte that would take the string's end with it is refused by the string's name.
+    let refused = write(&[(11, "A2 0A")], None).unwrap_err();
+    assert!(refused.starts_with("string battle.011: the game would not find where it ends"), "{refused}");
+    // The string for a win needs the game's own code there: not that of another program.
+    let mut other = vec![0; 0x9_B000];
+    other[..8].copy_from_slice(b"PS-X EXE");
+    other[0x18..0x1C].copy_from_slice(&0x8001_0000u32.to_le_bytes());
+    other[0x1C..0x20].copy_from_slice(&0x9_A800u32.to_le_bytes());
+    let changed = BTreeMap::from([(5, hex("A2"))]);
+    let failed = battle::write_scripts(&other, &scripts, &changed, &[], &codes()).unwrap_err();
+    assert!(failed.to_string().contains("does not have the call that shows a battle's last messages"), "{failed}");
 }
 
 #[test]
@@ -501,12 +575,30 @@ fn the_bosses_speeches_are_read_from_the_battles_scripts() {
     assert_eq!(last, 0x9_AC23);
     assert!(file[last..last + 16].iter().all(|byte| *byte == 0));
 
+    // What the limits say of the room: that of every script, and the bytes in it no routine reads.
+    let scripts = battle::scripts(&file, codes).unwrap();
+    assert_eq!(scripts.iter().map(|script| script.end - script.bytes.start).sum::<usize>(), 11_004);
+    assert_eq!(scripts.iter().map(|script| script.end - script.bytes.end).sum::<usize>(), 94);
+    assert!(battle::LIMITS.contains("11,004 bytes"));
+    // Nothing but the table refers to a script or into one, so that a script can move.
+    let references = program::references(disc).unwrap();
+    let block = battle::SCRIPTS + 4 * battle::SCRIPT_COUNT..battle::SCRIPTS_END;
+    let inside: Vec<usize> = references.referred.range(block).copied().collect();
+    assert_eq!(inside, starts);
+    for (entry, start) in starts.iter().enumerate() {
+        assert_eq!(references.words[start], [battle::SCRIPTS + 4 * entry]);
+    }
+    // The game finds the end of each string where the text ends.
+    for (at, line) in battle::battle_text(disc).unwrap().iter() {
+        assert_eq!(battle::skipped(&file[*at as usize..]), Some(line.data.len()), "{at}");
+    }
+
     let lines = battle::battle_text(disc).unwrap();
     let count = |wanted: fn(&When) -> bool| lines.values().filter(|line| wanted(&line.when)).count();
     assert_eq!(lines.len(), 144);
     assert_eq!(count(|when| *when == When::Start), 29);
     assert_eq!(count(|when| *when == When::Won), 10);
-    assert_eq!(count(|when| *when == When::Lost), 3);
+    assert_eq!(count(|when| *when == When::Settled), 3);
     assert_eq!(count(|when| matches!(when, When::Yes | When::No)), 2 * ANSWERS.len());
     for (yes, no) in ANSWERS {
         assert_eq!((lines[&yes].when, lines[&no].when), (When::Yes, When::No));
@@ -638,6 +730,28 @@ fn changed_strings_share_their_room_and_what_refers_to_them_follows() {
     assert!(refused.starts_with("string program.657760 found no place: "), "{refused}");
     assert!(refused.contains("16 bytes here with the zero byte that ends each, and this pack's need 17"), "{refused}");
     assert!(refused.ends_with("\n  program.657760 needs 1 byte"), "{refused}");
+}
+
+#[test]
+fn what_changed_strings_leave_is_given_and_repeated_strings_are_written_once_to_leave_more() {
+    let (file, strings) = made_up_program();
+    let rooms = program::rooms(&file, &strings, &program::references_in(&file), &codes());
+    // The first and the third take a byte each and its zero byte: the rest of their room is left.
+    let changed = BTreeMap::from([(0xA_0960, vec![0xA2]), (0xA_096A, vec![0xA1])]);
+    let written = program::write_strings(&file, &rooms, &changed).unwrap();
+    let left: usize = written.left.iter().map(|piece| piece.len()).sum();
+    assert_eq!((written.used, written.room, left), (4, 9, 5));
+    let mut after = file.clone();
+    for (at, data) in &written.patches {
+        after[*at..at + data.len()].copy_from_slice(data);
+    }
+    assert!(written.left.iter().all(|piece| after[piece.clone()].iter().all(|byte| *byte == 0)));
+    // The first and the fourth are the same text, but something points at the fourth's end; a string
+    // the pack changes is no copy either.
+    let repeated = program::repeated(&strings, &rooms, &BTreeMap::new());
+    assert!(repeated.values().all(|data| repeated.values().filter(|other| *other == data).count() > 1));
+    assert!(!repeated.contains_key(&0xA_0963), "the text after it would go along");
+    assert!(program::repeated(&strings, &rooms, &strings).is_empty());
 }
 
 #[test]
