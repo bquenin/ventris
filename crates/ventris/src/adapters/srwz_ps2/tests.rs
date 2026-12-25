@@ -497,6 +497,15 @@ fn a_build_says_which_strings_do_not_fit_and_why() {
 }
 
 #[test]
+fn a_build_takes_no_more_of_the_games_memory_than_it_can_spare() {
+    // The memory the game hands out starts at 0x789D00, and a build may take a megabyte of it.
+    assert_eq!(insert::memory_taken(0x78_9D00).unwrap(), 0);
+    assert_eq!(insert::memory_taken(0x88_9D00).unwrap(), 1_048_576);
+    let said = message(insert::memory_taken(0x88_9E00));
+    assert!(said.contains("takes 1048832 bytes") && said.contains("256 more than the 1048576"), "{said}");
+}
+
+#[test]
 fn a_changed_string_is_refused_by_the_round_trip() {
     let Some(disc) = game() else { return };
     let mut script = extract(&disc).unwrap();

@@ -16,8 +16,9 @@
 //!   and are written anew.
 //!
 //! The new part of the program is loaded after the room the stages' overlays are loaded in, and the
-//! memory the game hands out starts after it. A file that grows out of its sectors moves to a part
-//! of the disc that nothing uses: its place is in the disc's directory and in `VMAP.DAT`.
+//! memory the game hands out starts after it: `MAX_HEAP_RISE` is how much of that memory a build may
+//! take. A file that grows out of its sectors moves to a part of the disc that nothing uses: its place
+//! is in the disc's directory and in `VMAP.DAT`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
@@ -113,6 +114,21 @@ pub const PROLOGUE_WIDTH: usize = 528;
 const OVERLAYS_END: u32 = 0x78_9D00;
 const HEAP_STARTS: [(u32, u32); 2] = [(0x10_01D0, 0x10_01D8), (0x14_0644, 0x14_0650)];
 const HEAP_START_WORD: u32 = 0x3F_3FB4;
+/// How many bytes higher a build may have that memory start: a megabyte, 1,048,576. The memory ends
+/// below the stack, at about 0x1EFE000, wherever it starts, so whatever a build adds is taken from
+/// it. The game does not check that a large block it asks for was given: one that was not would be
+/// written at address 0, perhaps hours into a play.
+///
+/// The limit rests on what was left while the original game ran. Of the moments reached, a battle
+/// takes the most: it asks for 5,358,592 bytes and 487,424 at once, keeps the map, and loads its
+/// animations one at a time. With as much memory for the map as the game's largest takes
+/// (4,990,912 bytes), the largest free piece was then never under 6.7 megabytes, and by the size of
+/// the largest animation on the disc (1,032,192 bytes) it would be 6.0. In the scenes, on the map, in
+/// the intermission, the library and a movie it was never under 11.2. So a build that takes all it
+/// may still leaves about 5 for what was not reached, such as the end of the game with a full list of
+/// units. Every string translated, at 1.3 times the length English is expected to have, takes 204,032
+/// bytes.
+const MAX_HEAP_RISE: u32 = 0x10_0000;
 /// The header of the program's file that is of no use: the last, an empty part at `OVERLAYS_END`.
 const UNUSED_PART: usize = 208;
 /// What is left free after a grown overlay: the game clears a little after some of them.
@@ -688,7 +704,9 @@ pub fn build(disc: &Disc, texts: &Script, output: &Path, options: &BuildOptions)
     for (address, bytes) in &added.patches {
         program.put(*address, bytes);
     }
-    program.move_heap((base + added.data.len() as u32).next_multiple_of(0x100))?;
+    let start = (base + added.data.len() as u32).next_multiple_of(0x100);
+    let taken = memory_taken(start)?;
+    program.move_heap(start)?;
     ps2::add_part(&mut program.data, UNUSED_PART, base, &added.data)?;
     files.whole.insert(PROGRAM, program.data);
     let moved_files = files.write(disc, output)?;
@@ -703,10 +721,24 @@ pub fn build(disc: &Disc, texts: &Script, output: &Path, options: &BuildOptions)
             added.data.len()
         ));
     }
+    summary.push(format!("{taken} bytes of the game's working memory taken, of the {MAX_HEAP_RISE} a build may take"));
     if !moved_files.is_empty() {
         summary.push(format!("moved to an empty part of the disc: {}", moved_files.join(", ")));
     }
     Ok(Built { summary })
+}
+
+/// How many bytes a build takes from the memory the game hands out when it has it start at `start`,
+/// or a refusal if they are more than the game can spare.
+pub fn memory_taken(start: u32) -> Result<u32> {
+    let taken = start - OVERLAYS_END;
+    match taken.checked_sub(MAX_HEAP_RISE) {
+        None | Some(0) => Ok(taken),
+        Some(over) => text_error(format!(
+            "the translation takes {taken} bytes of the game's working memory, {over} more than the {MAX_HEAP_RISE} \
+             it can spare: shorten strings of the menus, the lists and the summaries that are longer than the game's own"
+        )),
+    }
 }
 
 /// A build under way: what each body of text adds to.

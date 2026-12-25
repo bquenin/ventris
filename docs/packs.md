@@ -409,6 +409,10 @@ Each game's limits are given by `ventris games`. What follows is what else a pac
 - Names a saved game keeps have no room to grow: the heroes' names take 7 bytes, the squads' 27.
 - Text that is a picture stays Japanese: the titles of windows, tabs, the library's menu, the banners of a
   phase. So do the names in the attract demos and the letters offered by the name-entry screen.
+- Longer strings of the menus, lists and summaries, and the narrow letters, are kept in memory the game
+  otherwise hands out. A build may take 1,048,576 bytes of it: its summary says how many it takes, and one
+  that takes more is refused, with how many too many. A test pack that changed every string, 1.3 times as
+  long as English is expected to be, took 204,032, so a full translation has room to spare.
 - Start from power-on in the emulator when testing a build: a saved state holds the old program, font and
   stage.
 
