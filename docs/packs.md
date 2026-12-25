@@ -426,10 +426,11 @@ Each game's limits are given by `ventris games`. What follows is what else a pac
   it had, until the player forms the squad again. A name that a later version of the pack no longer has shows as
   the game's own. The game as it was made, which is also what a pack that changes nothing builds, knows no such
   numbers: a save made with a translated copy may show the names of some squads wrongly there.
-- A letter in a save that the build has no glyph for, as no string of the pack has it any more, is drawn without
-  its accent if it is one of a western European language, and otherwise as the letter of one that has the same byte
-  (`Ж` as `N`, for `Ñ`), or as a blank if there is none. A build cannot have every letter: each takes a place the
-  game needs for its own characters.
+- A letter in a save that no string of the pack has any more has no glyph of its own in the build. If the pack
+  uses another letter that has the same byte, the save shows that one (`Ж` as `Ñ`). If it uses none, the letter is
+  drawn as the western European one with that byte, without its accent (`é` as `e`, and `Ж` as `N`, for `Ñ`), or as
+  a blank if there is none. A build cannot have every letter: each takes a place the game needs for its own
+  characters.
 - `program.3387664` and `program.3388304` are the titles of the saves in the console's own browser, which has
   wide characters only: 19 at most, the first 11 on one line and the rest on the next. ASCII letters are made
   wide, and letters with accents are refused.
