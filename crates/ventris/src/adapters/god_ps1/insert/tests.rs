@@ -1228,6 +1228,11 @@ fn a_line_with_a_name_and_no_space_is_split_or_refused() {
         // A line that fills the window with no name in it is as it was.
         assert_eq!(wrapped(&format!("{}\nあ", kana(18))), format!("{}\nあ", kana(18)));
         assert_eq!(laid(&format!("{}\nあ", kana(18)), true).unwrap(), vec![0xA2; 19]);
+        // Nor does a character written as a tag keep a line short: it is always as wide.
+        for tag in ["{K:0136}", "{W:0136}"] {
+            let full = format!("{tag}{}\nあ", kana(17));
+            assert_eq!(wrapped(&full), full);
+        }
     }
 }
 

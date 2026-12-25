@@ -968,7 +968,8 @@ fn wrap_to(
     font: Face,
     short_of_full: bool,
 ) -> Result<String> {
-    let cells = |name: &str, value: Option<&str>| match name {
+    // The cells of what the game fills in, and of a tag for one character of the game's, always as wide.
+    let inserted = |name: &str, value: Option<&str>| match name {
         "NAME" => NAME_CELLS,
         "NUM" => NUMBER_CELLS,
         "WORD" => WORD_CELLS,
@@ -979,8 +980,11 @@ fn wrap_to(
             Some(WORD_INSERT) => WORD_CELLS,
             _ => 0,
         },
-        "K" | "W" | "B" => 1,
         _ => 0,
+    };
+    let cells = |name: &str, value: Option<&str>| match name {
+        "K" | "W" | "B" => 1,
+        _ => inserted(name, value),
     };
     // What a character or a tag that is neither a space nor `{SAY}` takes of a line: pixels, cells.
     let size = |token: &Token| match token {
@@ -1032,7 +1036,9 @@ fn wrap_to(
                 true => (font.cell(), 1),
                 false => size(&token),
             };
-            let fills = |token: &Token| short_of_full && matches!(token, Token::Tag { .. }) && size(token).1 > 0;
+            let fills = |token: &Token| {
+                short_of_full && matches!(token, Token::Tag { name, value, .. } if inserted(name, *value) > 0)
+            };
             filled |= fills(&token);
             let ends_before = |token: &Token| matches!(token, Token::Char(char) if breaks_before(*char));
             if ends_before(&token) && (x, used) != start(speaking, indent) {
