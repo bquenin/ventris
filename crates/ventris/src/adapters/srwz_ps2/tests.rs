@@ -257,11 +257,12 @@ fn the_limits_a_translator_reads_are_those_a_build_keeps() {
     ));
     assert!(says("stg_010-info", &[insert::CAPTION_WIDTH, insert::CONDITION_WIDTH, insert::CONDITION_LINES]));
     assert!(says("stg_010-info", &[insert::POINT_WIDTH, insert::SYNOPSIS_WIDTH, insert::SYNOPSIS_LINES]));
+    assert!(says("stg_010-info", &[SQUAD_BYTES]) && says("program", &[CARD_TITLE_BYTES / 2]));
     assert!(says("battle_267", &[insert::BATTLE_WIDTH, insert::BATTLE_TEXT_LINES, letters::BATTLE_BUFFER - 1]));
     assert!(says("library-robots", &insert::LIBRARY_WIDTHS.map(|(_, width)| width)));
     assert!(says("summary", &[insert::SUMMARY_WIDTH, SUMMARY_LINES]));
     assert!(says("prologue", &[insert::PROLOGUE_WIDTH]));
-    assert!(says("places", &[PLACE_FIELD - 1]) && says("squads", &[SQUAD_NAME.len() - 1]));
+    assert!(says("places", &[PLACE_FIELD - 1]) && says("squads", &[SQUAD_BYTES, SQUAD_BYTES / 2]));
 }
 
 // --- the narrow letters
@@ -291,6 +292,84 @@ fn a_letter_is_a_byte_the_game_has_no_use_for() {
 }
 
 #[test]
+fn a_letter_keeps_its_byte_whatever_else_a_pack_uses() {
+    // The letters of each language that are not ASCII, and the punctuation it is written with.
+    let languages = [
+        // western
+        "«»ÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏÐÑÒÓÔÕÖØÙÚÛÜÝÞßàáâãäåæçèéêëìíîïðñòóôõöøùúûüýþÿŒœŸ–—’“”…",
+        // spanish
+        "¡ª«º»¿ÁÉÍÑÓÚÜáéíñóúü–—’“”…",
+        // portuguese
+        "ª«º»ÀÁÂÃÇÉÊÍÓÔÕÚàáâãçéêíóôõú–—’“”…",
+        // catalan
+        "«·»ÀÇÈÉÍÏÒÓÚÜàçèéíïòóúü–—’“”…",
+        // german
+        "«»ÄÖÜßäöü–—‘’“”„…",
+        // french
+        "«»ÀÂÆÇÈÉÊËÎÏÔÙÛÜàâæçèéêëîïôùûüÿŒœŸ–—’“”…",
+        // italian
+        "ª«º»ÀÈÉÌÍÒÓÙÚàèéìíòóùú–—’“”…",
+        // nordic
+        "«»ÁÄÅÆÉÍÐÖØÚÝÞáäåæéíðöøúýþ–—’“”…",
+        // dutch
+        "«»ÁÉËÍÏÓÖÚÜáéëíïóöúü–—’“”…",
+        // polish
+        "«»ÓóĄąĆćĘęŁłŃńŚśŹźŻż–—‘’“”„…",
+        // czech slovak
+        "«»ÁÄÉÍÓÔÚÝáäéíóôúýČčĎďĚěĹĺĽľŇňŔŕŘřŠšŤťŮůŽž–—‘’“”„…",
+        // hungarian
+        "«»ÁÉÍÓÖÚÜáéíóöúüŐőŰű–—‘’“”„…",
+        // romanian
+        "«»ÂÎâîĂăŞşŢţȘșȚț–—‘’“”„…",
+        // croatian slovene
+        "«»ĆćČčĐđŠšŽž–—‘’“”„…",
+        // turkish
+        "«»ÂÇÎÖÛÜâçîöûüĞğİıŞş–—’“”…",
+        // azeri
+        "«»ÇÖÜçöüĞğİıŞşƏə–—’“”…",
+        // lithuanian
+        "«»ĄąČčĖėĘęĮįŠšŪūŲųŽž–—‘’“”„…",
+        // latvian
+        "«»ĀāČčĒēĢģĪīĶķĻļŅņŠšŪūŽž–—‘’“”„…",
+        // estonian finnish
+        "«»ÄÅÕÖÜäåõöüŠšŽž–—‘’“”„…",
+        // esperanto
+        "«»ĈĉĜĝĤĥĴĵŜŝŬŭ–—’“”…",
+        // welsh
+        "«»ÁÂÉÊËÎÏÔÛáâéêëîïôûŴŵŶŷ–—’“”…",
+        // maltese
+        "«»ÀÈÌÒÙàèìòùĊċĠġĦħŻż–—’“”…",
+        // albanian
+        "«»ÇËçë–—’“”…",
+        // russian
+        "«»ЁАБВГДЕЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯабвгдежзийклмнопрстуфхцчшщъыьэюяё–—“„…",
+        // ukrainian
+        "«»ЄІЇАБВГДЕЖЗИЙКЛМНОПРСТУФХЦЧШЩЬЮЯабвгдежзийклмнопрстуфхцчшщьюяєіїҐґ—“„…",
+        // belarusian
+        "«»ЁІЎАБВГДЕЖЗЙКЛМНОПРСТУФХЦЧШЫЬЭЮЯабвгдежзйклмнопрстуфхцчшыьэюяёіў—“„…",
+        // bulgarian
+        "«»АБВГДЕЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЬЮЯабвгдежзийклмнопрстуфхцчшщъьюя–—“„…",
+        // serbian macedonian
+        "«»ЂЃЅЈЉЊЋЌЏАБВГДЕЖЗИКЛМНОПРСТУФХЦЧШабвгдежзиклмнопрстуфхцчшђѓѕјљњћќџ’“„",
+        // greek
+        "«»ΆΈΉΊΌΎΏΐΑΒΓΔΕΖΗΘΙΚΛΜΝΞΟΠΡΣΤΥΦΧΨΩΪΫάέήίΰαβγδεζηθικλμνξοπρςστυφχψωϊϋόύώ–…",
+    ];
+    for language in languages {
+        let together = letters::assigned(&language.chars().collect());
+        let bytes: BTreeSet<u8> = together.values().flatten().copied().collect();
+        assert_eq!(bytes.len(), language.chars().count(), "{language}");
+        // A later version of a pack may use more letters, or fewer: a saved game has the bytes alone.
+        for char in language.chars() {
+            assert_eq!(together[&char], letters::assigned(&BTreeSet::from([char]))[&char], "{char}");
+        }
+    }
+    // A character of no language takes a byte the others leave.
+    let (alone, with_sign) = (narrow_letters("é"), narrow_letters("©é"));
+    assert_eq!(alone.byte('é'), with_sign.byte('é'));
+    assert!(with_sign.byte('©').is_some() && with_sign.byte('©') != with_sign.byte('é'));
+}
+
+#[test]
 fn a_mark_is_drawn_in_one_cell_and_made_narrower_to_fit() {
     let letters = narrow_letters("SoWm");
     let ink = |cell: [u8; GLYPH_BYTES]| -> Vec<bool> {
@@ -314,6 +393,37 @@ fn what_stands_for_a_text_kept_elsewhere_has_no_byte_the_game_reads() {
     }
     assert_eq!((letters::short_pointer(0), letters::short_pointer(127)), ([0x1B, 0xA0], [0x1C, 0xDF]));
     assert_eq!(letters::pointer(letters::LONG_POINTERS - 1), [0x1F, 0xDF, 0xDF]);
+}
+
+#[test]
+fn a_name_a_saved_game_may_hold_has_the_same_number_in_every_build() {
+    use insert::{Elsewhere, Saved};
+    let build = |others: usize, name: &str| {
+        let mut elsewhere = Elsewhere::default();
+        for number in 0..others {
+            elsewhere.fit(format!("a string of the menus, {number}").into_bytes(), 8).unwrap();
+        }
+        let field = elsewhere.fit_saved(Saved::Pilot(7), name.as_bytes().to_vec(), 16);
+        (field, elsewhere.texts())
+    };
+    // The bytes a save took from one build lead to the pilot's name in a later one, which keeps more
+    // texts elsewhere, or has a name that fits its place.
+    let (saved, _) = build(0, "A name of many letters");
+    let number = (0..letters::LONG_POINTERS).find(|number| letters::pointer(*number)[..] == saved[..]).unwrap();
+    for (others, name) in [(0, "A name of many letters"), (40, "Another name of many letters"), (40, "Short")] {
+        let (field, texts) = build(others, name);
+        assert_eq!(texts[number], name.as_bytes());
+        assert_eq!(field, if name == "Short" { b"Short".to_vec() } else { saved.clone() });
+        // The others have numbers of their own.
+        assert_eq!(texts.iter().filter(|text| !text.is_empty()).count(), others + 1);
+    }
+    let last_pilot = (PILOTS.end - PILOTS.start) / PILOT_RECORD - 1;
+    let parts = [Saved::Part(0), Saved::Part(SQUAD_NAME_PARTS.len() - 1), Saved::MapSquad(0), Saved::MapSquad(327)];
+    let records = [Saved::Unit(0), Saved::Unit(UNITS - 1), Saved::Pilot(0), Saved::Pilot(last_pilot)];
+    let places: Vec<usize> = parts.into_iter().chain(records).map(Saved::place).collect();
+    // These are in saved games: they never change.
+    assert_eq!(places, [0, 30, 64, 391, 576, 1382, 1383, 2315]);
+    assert_eq!(insert::SAVED_TEXTS, 2316);
 }
 
 // --- on the game itself
@@ -454,12 +564,114 @@ fn the_strings_the_program_changes_in_place_are_what_a_build_takes_them_for() {
         "バリア貫通",
     ];
     assert_eq!(made, expected);
+    // What the names of squads are made of. Those of one character have room for the three bytes that stand
+    // for a text kept elsewhere, and the zero after them.
+    let parts: Vec<String> = SQUAD_NAME_PARTS.into_iter().map(text).collect();
+    assert_eq!(parts[..6], ["Ｚ", "Ｚ", "Ｚ", "小隊", "小隊", "隊"]);
+    for part in SQUAD_NAME_PARTS.map(|part| part as usize) {
+        let own = zero_ended(&program, part).unwrap().len();
+        assert!(own > 3 || program[part + own..part + 8].iter().all(|byte| *byte == 0), "{part}");
+    }
+    assert_eq!(CARD_TITLES.map(text), ["スーパーロボット大戦Ｚシステムデータ", "スーパーロボット大戦Ｚステージデータ"]);
+    for title in CARD_TITLES.map(|title| title as usize) {
+        let own = zero_ended(&program, title).unwrap().len();
+        assert!(program[title + own..=title + CARD_TITLE_BYTES].iter().all(|byte| *byte == 0));
+    }
     // The cells of the font for the marks are free.
     let sheet = font(&disc).unwrap();
     for code in FREE_CODES.into_iter().flatten() {
         let glyph = glyph_of(code, &table).unwrap() * GLYPH_BYTES;
         assert!(character(code).is_none() && sheet[glyph..glyph + GLYPH_BYTES].iter().all(|byte| *byte == 0));
     }
+}
+
+#[test]
+fn the_names_of_squads_and_the_conditions_keep_to_the_sizes_a_build_gives_them() {
+    let Some(disc) = game() else { return };
+    let table = looked_up(&disc).unwrap();
+    let script = extract(&disc).unwrap();
+    let longest = |section: &str| script[section].values().map(|name| 2 * name.chars().count()).max();
+    assert_eq!((longest("squads"), longest("map-squads")), (Some(20), Some(SQUAD_BYTES)));
+    let (mut names, mut on_maps) = (Vec::new(), 0);
+    // How many conditions of an SR point have one line, two and three.
+    let mut points = [0; insert::CONDITION_LINES];
+    for overlay in overlays(&disc).unwrap().iter() {
+        let StageStrings { info, kinds, .. } = stage_strings(overlay, &table);
+        // The names the stage's commands give: a name that a squad on the map has as well is in `map-squads`.
+        for command in (OVERLAY_HEADER..overlay.image.len() - 11).step_by(4) {
+            if word(&overlay.image, command) != Some(NAME_SQUAD) {
+                continue;
+            }
+            let Some(offset) = word(&overlay.image, command + 8).unwrap().checked_sub(STAGE_BASE) else { continue };
+            match info.get(&offset) {
+                Some(name) => {
+                    assert_eq!(kinds[&offset], Info::Squad);
+                    names.push(name.len());
+                }
+                None => on_maps += usize::from(pointed_squads(overlay).contains(&offset)),
+            }
+        }
+        for (offset, _) in kinds.iter().filter(|(_, kind)| **kind == Info::Point) {
+            points[info[offset].iter().filter(|byte| **byte == LINE).count()] += 1;
+        }
+    }
+    println!("SR points: {points:?}");
+    assert!(points[1] > 30 && points[2] == 1);
+    assert_eq!((names.len(), on_maps), (10, 7));
+    assert!(names.iter().all(|name| *name <= SQUAD_BYTES));
+    // Each unit has its number first in its record, and a name with room for what stands for another.
+    let lists = lz_varint::decompress(&disc.read_from(DATA_LISTS, 0).unwrap(), 0).unwrap().0;
+    let units = unit_names(&lists);
+    assert_eq!((units.len(), units.values().max()), (348, Some(&(UNITS - 1))));
+    assert!(units.keys().all(|name| zero_ended(&lists, *name as usize).unwrap().len() > 3));
+    assert!((0..UNITS).all(|unit| word(&lists, UNIT_TABLE + unit * UNIT_RECORD) == Some(unit as u32)));
+}
+
+#[test]
+fn a_choice_has_a_line_for_each_answer_its_record_counts_after_the_question() {
+    let Some(disc) = game() else { return };
+    let table = looked_up(&disc).unwrap();
+    let mut found = Vec::new();
+    for overlay in overlays(&disc).unwrap().iter() {
+        let StageStrings { lines, .. } = stage_strings(overlay, &table);
+        let at = |offset: usize| word(&overlay.image, offset).unwrap_or(0);
+        for record in (OVERLAY_HEADER..overlay.image.len() - RECORD_SIZE).step_by(RECORD_ALIGNMENT) {
+            let line = at(record + RECORD_TEXT).checked_sub(STAGE_BASE).and_then(|offset| lines.get(&offset));
+            if let Some(line) = line.filter(|_| CHOICE_KINDS.contains(&at(record))) {
+                let breaks = line.iter().filter(|byte| **byte == LINE).count();
+                // Who chooses is on a line before the question, but for the stage the makers tried things in.
+                let before = if overlay.name == "stg_901" { 1 } else { 2 };
+                assert_eq!(breaks + 1, before + at(record + RECORD_TEXT + 4) as usize);
+                found.push(at(record));
+            }
+        }
+    }
+    let of_kind = |kind: u32| found.iter().filter(|found| **found == kind).count();
+    assert_eq!(CHOICE_KINDS.map(of_kind), [4, 10, 5]);
+}
+
+#[test]
+fn a_string_that_is_no_longer_in_the_script_may_stay_in_a_pack_unchanged() {
+    // Versions of ventris that could only extract this game had 41 strings more in its script.
+    let Some(disc) = game() else { return };
+    let output = std::env::temp_dir().join("ventris-srwz-withdrawn.iso");
+    let build = |number: u32, text: &str, first: &str| {
+        let strings = BTreeMap::from([(number, text.to_string()), (SAME_STRINGS[0].0, first.to_string())]);
+        // The second string is refused whatever the first is, so that no image is written.
+        let refused = BTreeMap::from([(0, "A squad with a name of many letters".to_string())]);
+        let script = Script::from([("program".to_string(), strings), ("squads".to_string(), refused)]);
+        let said = message(insert::build(&disc, &script, &output, &BuildOptions::default()));
+        assert!(said.contains("string squads.000") && !output.exists(), "{said}");
+        said
+    };
+    for (number, text) in [(3_247_208, "０００"), (3_388_480, "ランド"), (3_400_448, "ランド・トラビス")]
+    {
+        assert!(!build(number, text, "Rand").contains("program."), "{number}");
+    }
+    // The hero's name, which is there many times, may be translated in each.
+    assert!(!build(3_388_480, "Rand", "Rand").contains("program."));
+    assert!(build(3_388_480, "Randy", "Rand").contains("string program.3388480 is a copy of program.3372800"));
+    assert!(build(3_247_208, "000", "Rand").contains("string program.3247208 is not for a translation"));
 }
 
 #[test]
@@ -476,6 +688,22 @@ fn a_build_says_which_strings_do_not_fit_and_why() {
     set("flow-info", CHART_NUMBER, "Episode");
     set("squads", 0, "A squad with a name of many letters");
     set("battle_267", 13_412, &"I will show you how I fight! ".repeat(6));
+    // Ten characters the pen moves 64 pixels for, then eight on the line after such a tag, and a line of
+    // small letters, which fits.
+    set("battle_267", 13443, &format!("{{ADVANCE:40}}{}", "あ".repeat(10)));
+    set("battle_267", 13482, &format!("{{34:40}}あ\n{}", "あ".repeat(8)));
+    set("battle_267", 13521, &format!("{{WIDTH:08}}{{ADVANCE:08}}{}", "I will fight! ".repeat(11)));
+    // The SR point's condition; a squad's name that a stage's own command gives; a glossary term, whose
+    // lines stay as they are; a question with one answer of its two.
+    set("stg_024-info", 116_800, "Win\nwithin\nnine\nturns.");
+    set("stg_033-info", 100_696, "The Roof of the whole of Yapan");
+    set("stg_001-info", 32_432, "Glory Star");
+    set("stg_030a", 30_912, "{HERO}\n\"What now?\"\n\"Join Sara's team\"");
+    set("program", OVER_BLANKS[0], "Map weapon");
+    set("program", OVER_BLANKS[1], "Charge weapon (　　　)");
+    // Titles that the console's own browser shows.
+    set("program", 3_387_664, "Super Robot Wars Z System Data");
+    set("program", 3_388_304, "Étoile");
     let output = std::env::temp_dir().join("ventris-srwz-refused.iso");
     let said = message(insert::build(&disc, &script, &output, &BuildOptions::default()));
     assert!(!output.exists());
@@ -486,13 +714,25 @@ fn a_build_says_which_strings_do_not_fit_and_why() {
         ("program.3426320", "must have the two wide blanks"),
         ("program.3372800", "takes 10 bytes, and there is room for 7: shorten it"),
         ("flow-info.73392", "must end with ００"),
-        ("squads.000", "takes 35 bytes, and there is room for 27: shorten it"),
+        ("squads.000", "takes 35 bytes, and there is room for 22: shorten it"),
+        ("battle_267.13443", "wider than the battle band, 462 pixels"),
+        ("battle_267.13482", "wider than the battle band, 462 pixels"),
+        ("stg_024-info.116800", "takes 4 lines, and the condition of the SR point shows 3: shorten it"),
+        ("stg_033-info.100696", "takes 30 bytes, and there is room for 22: shorten it"),
+        ("stg_001.34000", "links to '"),
+        ("stg_030a.30912", "has 3 lines, and must have the 4 of the game's own"),
+        ("program.3429568", "must end with three wide blanks in brackets, （　　　）"),
+        ("program.3387664", "is 30 characters, and there is room for 19: shorten it"),
+        ("program.3388304", "has 'É'"),
         ("battle_267.13412", "and the battle band shows 2: shorten it"),
     ] {
         assert!(
             said.lines().any(|line| line.contains(&format!("string {name}")) && line.contains(why)),
             "{name}\n{said}"
         );
+    }
+    for name in ["battle_267.13521", "program.3429600"] {
+        assert!(!said.contains(name), "{name}\n{said}");
     }
 }
 

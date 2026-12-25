@@ -228,8 +228,23 @@ const SPIRIT_MARKS: [u32; 6] = [3424176, 3424224, 3424272, 3424320, 3424368, 342
 /// good each is over the blank after its mark.
 const RATED_ROWS: [u32; 11] =
     [3398112, 3408008, 3408376, 3408760, 3409112, 3409464, 3411712, 3413320, 3429096, 3429976, 3439032];
-/// The strings the program draws a picture over the last blanks of.
+/// The strings the program draws a picture over the last blanks of, and what each ends with. It finds
+/// the place from the end of the text, so what it ends with has to be as wide as it is.
 const OVER_BLANKS: [u32; 4] = [3429568, 3429600, 3429632, 3429664];
+const BLANKS_END: &str = "（　　　）";
+/// The titles of the game's saves, which the console's own browser shows: it draws two-byte characters
+/// alone. The room for each is the bytes up to the next string, less the zero that ends it.
+const CARD_TITLES: [u32; 2] = [3387664, 3388304];
+const CARD_TITLE_BYTES: usize = 39;
+/// The strings the program makes names of squads of, which a saved game keeps: the name the first squad
+/// has, what it puts after the name of a pilot or a unit, whole names, and the short names it has for some
+/// units. A text kept elsewhere is known in a save by its place here, so one may be added, at the end, and
+/// none taken out or moved.
+const SQUAD_NAME_PARTS: [u32; 31] = [
+    3372936, 3392112, 3405096, 3410336, 3410440, 3410448, 3410456, 3410472, 3410488, 3410512, 3410536, 3410552,
+    3410568, 3410584, 3410600, 3410616, 3410632, 3410640, 3410656, 3410672, 3410688, 3410704, 3410720, 3410736,
+    3410752, 3410768, 3410784, 3410800, 3410816, 3410824, 3410848,
+];
 /// The ratings, each a string of its own, one after another in the program's tables.
 const RATINGS: [&str; 8] = ["Ｓ", "Ａ", "Ｂ", "Ｃ", "Ｄ", "Ｅ", "Ｘ", "−"];
 /// A row of three marks, for air, land and water, that the program writes `TWO_BYTE_STRINGS` over.
@@ -365,6 +380,8 @@ const MARKET_ADVERT: usize = 452;
 const ADVERT_FIELD: usize = 140;
 const BEFORE_ADVERT: [u8; 12] = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0];
 const SHORTEST_ADVERT: usize = 10;
+/// The command of a stage's code that gives a squad a name, whose address is the second word after it.
+const NAME_SQUAD: u32 = 5039;
 /// The compiler puts every string of an overlay on a multiple of this.
 const OVERLAY_ALIGNMENT: usize = 8;
 /// The intermission's overlay: its summaries of the stages and its button hints, two lists of
@@ -400,6 +417,11 @@ const DATA_LISTS_STRINGS: usize = 0x6_1680;
 const PILOTS: std::ops::Range<usize> = 0x2160..0x2_A2E0;
 const PILOT_RECORD: usize = 0xB0;
 const PILOT_NAMES: [std::ops::Range<usize>; 3] = [2..23, 23..46, 46..69];
+/// The records of the units, and where each has the address of its name.
+const UNIT_TABLE: usize = 0x4_CAE0;
+const UNITS: usize = 807;
+const UNIT_RECORD: usize = 68;
+const UNIT_NAME: usize = 4;
 /// A pilot's name is numbered by its record times this, plus its place in the record.
 const PILOT_STRIDE: u32 = 10;
 
@@ -462,6 +484,9 @@ const SR_POINT_BLOCK: usize = 5;
 const TUTORIAL_BLOCK: usize = 6;
 const SQUAD_RECORD: usize = 0x11E;
 const SQUAD_NAME: std::ops::Range<usize> = 2..0x1E;
+/// The most bytes of a squad's name. The game copies it, whole, into a field of 23 bytes of the squad's
+/// record, which a saved game keeps, and what follows it there is not text.
+const SQUAD_BYTES: usize = 22;
 /// The manual's index is the first of the tutorial's entries: tables, then its strings from here.
 const INDEX_STRINGS: usize = 0x126;
 /// A help item's header, before its string.
@@ -1018,6 +1043,8 @@ enum Info {
     Description,
     /// What the scenario chart tells of a stage.
     Synopsis,
+    /// The name a command of the stage gives a squad.
+    Squad,
 }
 
 /// The strings of a stage's overlay, each under its offset in it.
@@ -1111,6 +1138,12 @@ pub fn stage_strings(overlay: &Overlay, looked_up: &HashMap<u16, usize>) -> Stag
         }
     }
     info.extend(adverts(overlay, looked_up).into_iter().map(|(at, size)| (at as u32, image[at..at + size].to_vec())));
+    for place in
+        (OVERLAY_HEADER..image.len().saturating_sub(11)).step_by(4).filter(|at| word(image, *at) == Some(NAME_SQUAD))
+    {
+        let name = inside(at(place + 8)).map(|offset| offset as u32).filter(|offset| info.contains_key(offset));
+        kinds.extend(name.map(|offset| (offset, Info::Squad)));
+    }
     // What is a line is not also something else.
     info.retain(|offset, _| !lines.contains_key(offset));
     StageStrings { lines, info, kinds }
@@ -1365,6 +1398,18 @@ fn pilot_names(lists: &[u8]) -> Numbered {
             if !name.is_empty() {
                 found.insert(record as u32 * PILOT_STRIDE + place as u32, name.to_vec());
             }
+        }
+    }
+    found
+}
+
+/// The names of the units, by where each is in the data lists, and the first unit that has it.
+fn unit_names(lists: &[u8]) -> HashMap<u32, usize> {
+    let mut found = HashMap::new();
+    for unit in 0..UNITS {
+        let address = word(lists, UNIT_TABLE + unit * UNIT_RECORD + UNIT_NAME);
+        if let Some(offset) = address.and_then(|address| address.checked_sub(DATA_LISTS_BASE)) {
+            found.entry(offset).or_insert(unit);
         }
     }
     found
@@ -1894,7 +1939,7 @@ static KINDS: [TextKind; 16] = [
     TextKind {
         wrap: true,
         limits: "lines are fitted to the box: 504 pixels in a scene, about 55 narrow letters, and 424 over the map, \
-                 about 50, and under the speaker's name 3 of them show; the answers to a question stay a line each; \
+                 about 50, and under the speaker's name 3 of them show; a question keeps its number of lines, an answer in each; \
                  a string takes 400 bytes at most",
         trial: Some(("stg_010.17696", "stg_010.17536")),
         ..changeable("dialogue", is_stage_lines)
@@ -1902,8 +1947,8 @@ static KINDS: [TextKind; 16] = [
     TextKind {
         wrap: true,
         limits: "a place's caption is one line of 552 pixels, a condition 3 lines of 464, the condition of the SR \
-                 point one of 494, and a synopsis 11 lines of 448; a glossary entry's descriptions have lines of 504; \
-                 a stage's advertisement takes 127 bytes",
+                 point 3 of 494, and a synopsis 11 lines of 448; a glossary entry's descriptions have lines of 504; \
+                 a stage's advertisement takes 127 bytes, and the name a stage gives a squad 22",
         trial: Some(("stg_010-info.36928", "stg_010-info.36944")),
         ..changeable("captions", is_stage_info)
     },
@@ -1925,7 +1970,7 @@ static KINDS: [TextKind; 16] = [
     },
     TextKind {
         limits: "nothing checks a string's width against its place on the screen, or breaks its lines; the heroes' \
-                 names take 7 bytes, and strings the game writes numbers or marks into keep their form, which a \
+                 names take 7 bytes, the titles of the saves 19 characters, and strings the game writes numbers or marks into keep their form, which a \
                  note above each gives",
         trial: Some(("program.3368456", "program.3368368")),
         ..changeable("menus", is_program)
@@ -1988,7 +2033,7 @@ static KINDS: [TextKind; 16] = [
     },
     TextKind {
         numbered_by_place: false,
-        limits: "a name takes 27 bytes at most, 27 narrow letters or 13 wide characters: a saved game keeps it",
+        limits: "a name takes 22 bytes at most, 22 narrow letters or 11 wide characters: a saved game keeps it",
         trial: Some(("squads.061", "squads.063")),
         ..changeable("squads", is_squads)
     },
@@ -2025,6 +2070,9 @@ fn string_note(section: &str, number: u32) -> Option<&'static str> {
          ten narrow letters."
     } else if OVER_BLANKS.contains(&number) {
         "The game draws a picture over the three wide blanks, from the end of the text: keep （　　　） at the end."
+    } else if CARD_TITLES.contains(&number) {
+        "The title of a save in the console's own browser, which has wide characters only: 19 at most, on a line of 11 \
+         and one of 8. Letters of ASCII are made wide; no others can be drawn."
     } else {
         return None;
     })

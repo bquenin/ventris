@@ -12,11 +12,12 @@
 //!   break of the battle lines, and `<` and `[` the icons of the help: they are moved too, so that a
 //!   letter is never taken for one.
 //!
-//! The other letters a pack uses, those with accents or of another alphabet, share the bytes that
-//! are left (`FREE`), handed out for each build: each letter the one that goes with its Unicode
-//! number where no other has it, so that a name in a saved game still reads the same when a later
-//! version of a pack uses more letters. None is the first byte of a two-byte character, so
-//! the parts of the game that step through a string a character at a time step over them rightly.
+//! The other letters, those with accents or of another alphabet, share the 73 bytes that are left
+//! (`FREE`). A saved game holds names of squads as bytes, so a letter must be the same byte in every
+//! build: `ASSIGNED` has the byte of each letter of the languages written with these alphabets, no two
+//! letters of one language with the same. Only characters outside one language's own take what byte is
+//! free. None is the first byte of a two-byte character, so the parts of the game that step through a
+//! string a character at a time step over them rightly.
 //!
 //! Three more bytes (`FIRST_POINTER` and up) stand for a whole text kept somewhere else: the byte and
 //! the two after it are its number in a table of addresses, and the drawing loop goes on there and
@@ -61,6 +62,84 @@ const MOVED: [(char, u8); 20] = [
 ];
 /// The bytes for the letters that are not ASCII, in the order they are handed out.
 const FREE: [std::ops::RangeInclusive<u8>; 4] = [0x16..=0x1A, 0x7F..=0x80, 0xA0..=0xDF, 0xFD..=0xFE];
+/// The characters each of them is, one for each language that has a letter there: none of the letters and
+/// punctuation of a language share a byte. A name in a saved game is read by this table, so a character
+/// here never changes its byte; one may be added to a byte.
+const ASSIGNED: [(u8, &str); 73] = [
+    (0x16, "ўџґ–"),
+    (0x17, "ÒĄĝīŘşŰŷφЦ"),
+    (0x18, "ÜŜťŪżȘπёќҐ"),
+    (0x19, "λЎЩ’"),
+    (0x1A, "ÔĜŅŞŻΦМ"),
+    (0x7F, "ÓĦıĻŢΊД"),
+    (0x80, "ªûĂĠłžωр"),
+    (0xA0, "«"),
+    (0xA1, "øğŁŽΈЁїћ"),
+    (0xA2, "ÂāąŤρл"),
+    (0xA3, "ÁĀăŃςс"),
+    (0xA4, "ÃĽńσт"),
+    (0xA5, "Àšτу"),
+    (0xA6, "ÆĘņŔΆф"),
+    (0xA7, "ÅĆěυх"),
+    (0xA8, "ÇćĈďψц"),
+    (0xA9, "ÄĉΉч"),
+    (0xAA, "ÊĊŇϊъіњ"),
+    (0xAB, "ÉċχЄЈы"),
+    (0xAC, "Ëňόьј"),
+    (0xAD, "ÈČϋэєѕ"),
+    (0xAE, "Îčώюѓ"),
+    (0xAF, "ÍƏύЋя"),
+    (0xB0, "ÏĎĐŐΌА"),
+    (0xB1, "ÌđőΎБ"),
+    (0xB2, "ĒŒΏВ"),
+    (0xB3, "ēœΐГ"),
+    (0xB4, "Αђ—"),
+    (0xB5, "ÕŕΒЕ"),
+    (0xB6, "ÑĖΓЖ"),
+    (0xB7, "ÖėΔЗ"),
+    (0xB8, "ÐΕИ‘"),
+    (0xB9, "ÙęřșəΖЅЙ"),
+    (0xBA, "ØĚŚȚΗК"),
+    (0xBB, "ÚśțΘЛ"),
+    (0xBC, "Ι“"),
+    (0xBD, "ÛŝΚН"),
+    (0xBE, "ÞĞΛ„"),
+    (0xBF, "Μш”"),
+    (0xC0, "àŠΝО"),
+    (0xC1, "¡ÝġΞП"),
+    (0xC2, "âĢΟР"),
+    (0xC3, "ßģţΠС"),
+    (0xC4, "äĤΡТ"),
+    (0xC5, "áĥΣУ"),
+    (0xC6, "Ѓ…"),
+    (0xC7, "ãħΤФ"),
+    (0xC8, "åΥХ"),
+    (0xC9, "æΧЧ"),
+    (0xCA, "çĪΨШ"),
+    (0xCB, "ëūΩЊщ"),
+    (0xCC, "èŬΪІЉЪ"),
+    (0xCD, "éŭΫЇЫљ"),
+    (0xCE, "êĮŮάЌЬ"),
+    (0xCF, "ìįůέЂЭ"),
+    (0xD0, "íİήЏЮ"),
+    (0xD1, "îűίЯ"),
+    (0xD2, "ïŲΰа"),
+    (0xD3, "ðųαб"),
+    (0xD4, "ñĴŴβв"),
+    (0xD5, "òĵŵγг"),
+    (0xD6, "óĶŶδд"),
+    (0xD7, "·ôķεе"),
+    (0xD8, "Ÿζж"),
+    (0xD9, "õĹŹηз"),
+    (0xDA, "ºöĺźθи"),
+    (0xDB, "»"),
+    (0xDC, "ùļιй"),
+    (0xDD, "úκк"),
+    (0xDE, "üľμм"),
+    (0xDF, "¿ýνн"),
+    (0xFD, "þξо"),
+    (0xFE, "ÿοп"),
+];
 /// A short piece of the line the game draws under a glossary link, and how far it moves the pen.
 const UNDERLINE: u8 = 0xFF;
 const UNDERLINE_ADVANCE: u8 = 3;
@@ -110,10 +189,21 @@ pub fn narrow_in(text: &str, in_font: &dyn Fn(char) -> bool) -> impl Fn(char) ->
     move |char| char.is_ascii() || lacking.contains(&char) || (is_narrow(char) && !east_asian)
 }
 
-/// The byte a letter that is not ASCII takes if it is free: the letters of an alphabet follow one
-/// another in Unicode, so the last six bits of their numbers tell those of one alphabet apart.
-fn preferred(char: char) -> u8 {
-    0xA0 + (char as u32 & 0x3F) as u8
+/// The byte each of the characters of `used` that are not ASCII is, by `ASSIGNED`. One that is not there,
+/// or whose byte another of the pack's has, takes the first that is left, or none.
+pub fn assigned(used: &BTreeSet<char>) -> BTreeMap<char, Option<u8>> {
+    let mut found: BTreeMap<char, Option<u8>> = BTreeMap::new();
+    let mut free: BTreeSet<u8> = FREE.into_iter().flatten().collect();
+    for (byte, chars) in ASSIGNED {
+        if let Some(char) = chars.chars().find(|char| used.contains(char)) {
+            found.insert(char, Some(byte));
+            free.remove(&byte);
+        }
+    }
+    for char in used.iter().filter(|char| !char.is_ascii()) {
+        found.entry(*char).or_insert_with(|| free.pop_first());
+    }
+    found
 }
 
 /// The letters a build draws: the byte each is, how far each moves the pen, and its glyph.
@@ -130,7 +220,7 @@ impl Letters {
     /// The letters for the characters a pack uses, drawn from `sources`, and a piece of `line`, the
     /// game's own glyph for an underline.
     pub fn new(used: &BTreeSet<char>, sources: &[Font], line: &[u8]) -> Result<Letters> {
-        let mut free: BTreeSet<u8> = FREE.into_iter().flatten().collect();
+        let assigned = assigned(used);
         let mut bytes = BTreeMap::new();
         let others = used.iter().filter(|char| !char.is_ascii()).count();
         for char in used {
@@ -140,7 +230,7 @@ impl Letters {
                     return text_error(format!("the pack uses a control character, U+{:04X}", *char as u32));
                 }
                 None if char.is_ascii() => *char as u8,
-                None => match Some(preferred(*char)).filter(|byte| free.contains(byte)).or(free.first().copied()) {
+                None => match assigned[char] {
                     Some(byte) => byte,
                     None => {
                         return text_error(format!(
@@ -151,7 +241,6 @@ impl Letters {
                     }
                 },
             };
-            free.remove(&byte);
             bytes.insert(*char, byte);
         }
         let mut letters = Letters { bytes, advances: [0; 256], drawn: Vec::new(), glyphs: Vec::new() };

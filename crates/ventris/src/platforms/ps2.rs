@@ -95,12 +95,22 @@ pub struct Disc {
     pub files: BTreeMap<String, (u32, u32)>,
     /// Where in the image each file's directory record is.
     pub records: BTreeMap<String, u64>,
+    /// Where each folder's own list of files is, in the same way; the root's name is empty.
+    folders: BTreeMap<String, (u32, u32)>,
     /// What `keep` holds.
     kept: Mutex<Kept>,
 }
 
 /// What has been worked out from an image and is kept with it, by name.
 type Kept = HashMap<&'static str, Arc<dyn Any + Send + Sync>>;
+
+/// What a disc's folders list: the files, each with where it is and where its directory record is, and
+/// the folders themselves.
+#[derive(Default)]
+struct Listing {
+    files: Vec<(String, (u32, u32), u64)>,
+    folders: BTreeMap<String, (u32, u32)>,
+}
 
 impl Disc {
     pub fn open(path: &Path) -> Result<Disc> {
@@ -112,6 +122,7 @@ impl Disc {
             publisher: String::new(),
             files: BTreeMap::new(),
             records: BTreeMap::new(),
+            folders: BTreeMap::new(),
             kept: Mutex::new(HashMap::new()),
         };
         let volume = disc.sectors(VOLUME_SECTOR, SECTOR)?;
@@ -121,9 +132,10 @@ impl Disc {
         disc.label = ascii(&volume[40..72]).trim_matches(is_blank).to_string();
         disc.publisher = ascii(&volume[318..446]).trim_matches(is_blank).to_string();
         let (first, size) = extent(&volume[ROOT_RECORD..]);
-        let mut found = Vec::new();
+        let mut found = Listing::default();
         disc.list(first, size, "", 0, &mut found)?;
-        for (name, entry, record) in found {
+        disc.folders = found.folders;
+        for (name, entry, record) in found.files {
             disc.files.insert(name.clone(), entry);
             disc.records.insert(name, record);
         }
@@ -141,19 +153,13 @@ impl Disc {
         read_at(&mut self.image(), sector * SECTOR, size).map_err(at(&self.path))
     }
 
-    /// The files of a directory and of the directories inside it, added to `found`: each one's
-    /// path, where it is, and where in the image its directory record is.
-    fn list(
-        &self,
-        sector: u32,
-        size: u32,
-        prefix: &str,
-        depth: usize,
-        found: &mut Vec<(String, (u32, u32), u64)>,
-    ) -> Result<()> {
+    /// The files of a directory and of the directories inside it, added to `found` with the
+    /// directories themselves.
+    fn list(&self, sector: u32, size: u32, prefix: &str, depth: usize, found: &mut Listing) -> Result<()> {
         if depth > DEEPEST_FOLDER {
             return image_error(format!("{} has folders inside folders without end", self.path.display()));
         }
+        found.folders.insert(prefix.trim_end_matches('/').to_string(), (sector, size));
         let data = self.sectors(u64::from(sector), u64::from(size))?;
         let mut position = 0;
         while position < data.len() {
@@ -180,7 +186,7 @@ impl Disc {
             if record[25] & DIRECTORY != 0 {
                 self.list(first, size, &format!("{path}/"), depth + 1, found)?;
             } else {
-                found.push((path, (first, size), place));
+                found.files.push((path, (first, size), place));
             }
         }
         Ok(())
@@ -437,16 +443,18 @@ impl Copy<'_> {
 /// new contents, in pieces and of any size, for the file that ends the image; whatever followed
 /// that file follows it again, and the sizes ISO 9660 records are brought up to date.
 ///
-/// What can be refused is refused before anything is written. If writing fails part-way, what was
-/// written is removed.
+/// What can be refused is refused before anything is written. The copy is written beside `output`
+/// under a name of its own and put in its place once it is whole, so a build that fails leaves
+/// whatever was there before.
 pub fn write_image(disc: &Disc, output: &Path, patches: &[(&str, u64, Vec<u8>)], tail: Option<Tail<'_>>) -> Result<()> {
     write_image_with(disc, output, patches, &[], tail)
 }
 
-/// Check that `placed` go where nothing else is: inside the image, apart from each other and from
-/// every other file, and over sectors that are zero in the original where they leave their file's
-/// old place.
-fn check_placed(disc: &Disc, placed: &[Placed<'_>], image_size: u64) -> Result<()> {
+/// Check that `placed` go where nothing else is: inside the image, apart from each other, from every
+/// other file and from the folders, and over sectors that are zero in the original where they leave
+/// their file's old place. A file that ends the image and is given new contents, `ending` with the
+/// sector it starts at, may take any room from there on, so nothing is put after its start.
+fn check_placed(disc: &Disc, placed: &[Placed<'_>], image_size: u64, ending: Option<(&str, u64)>) -> Result<()> {
     let stretch = |sector: u32, size: u64| (u64::from(sector), u64::from(sector) + sectors_for(size));
     let meet = |a: (u64, u64), b: (u64, u64)| a.0 < b.1 && b.0 < a.1;
     for (at, Placed { name, sector, data }) in placed.iter().enumerate() {
@@ -457,6 +465,17 @@ fn check_placed(disc: &Disc, placed: &[Placed<'_>], image_size: u64) -> Result<(
         let place = stretch(*sector, data.len() as u64);
         if place.1 * SECTOR > image_size {
             return image_error(format!("{name} would end after the end of the image"));
+        }
+        if let Some((last, _)) = ending.filter(|(last, start)| last != name && place.1 > *start) {
+            return image_error(format!(
+                "{name} cannot be put at sector {sector}: {last}, which is given new contents, ends the image"
+            ));
+        }
+        if let Some((folder, _)) =
+            disc.folders.iter().find(|(_, (first, size))| meet(place, stretch(*first, u64::from(*size))))
+        {
+            let folder = if folder.is_empty() { "the root folder".into() } else { format!("the folder {folder}") };
+            return image_error(format!("{name} cannot be put at sector {sector}: {folder} is there"));
         }
         let others = disc.files.iter().filter(|(other, _)| other.as_str() != *name);
         let others = others.map(|(other, (sector, size))| (other.as_str(), stretch(*sector, u64::from(*size))));
@@ -505,7 +524,8 @@ pub fn write_image_with(
             _ => return image_error(format!("{name} is not the file that ends {}", disc.path.display())),
         }
     }
-    check_placed(disc, placed, image_size)?;
+    let last = tail.as_ref().map(|(name, _)| *name).zip(ending.map(|(first, _)| first));
+    check_placed(disc, placed, image_size, last)?;
     let ends = |name: &str| tail.as_ref().is_some_and(|(ending, _)| *ending == name);
     if let Some(both) =
         placed.iter().find(|file| ends(file.name) || patches.iter().any(|(name, ..)| *name == file.name))
@@ -521,16 +541,22 @@ pub fn write_image_with(
         }
         places.push((disc.offset(name)? + offset, data));
     }
-    // The image is still open for reading, and opening it for writing would empty it.
+    // The image is still open for reading, and is not to be replaced.
     if let (Ok(source), Ok(target)) = (fs::canonicalize(&disc.path), fs::canonicalize(output))
         && source == target
     {
         return image_error(format!("{} is the image being read: a copy cannot be written over it", output.display()));
     }
 
+    // The copy has a name of its own until it is whole. `output` may be another name of the image that
+    // is read, a link to the same file, so it is never opened: its name is given to the new file. The
+    // copy's own name carries the process's number, and a file that has it already is not opened.
+    let mut partial = output.file_name().unwrap_or_default().to_os_string();
+    partial.push(format!(".{}.part", std::process::id()));
+    let partial = output.with_file_name(partial);
     let source = File::open(&disc.path).map_err(at(&disc.path))?;
-    let out = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(output).map_err(at(output))?;
-    let mut copy = Copy { source, source_path: &disc.path, out, out_path: output, buffer: vec![0; CHUNK] };
+    let out = OpenOptions::new().read(true).write(true).create_new(true).open(&partial).map_err(at(&partial))?;
+    let mut copy = Copy { source, source_path: &disc.path, out, out_path: &partial, buffer: vec![0; CHUNK] };
     let written = (|| -> Result<()> {
         copy.copy(Some(ending.map_or(image_size, |(first, _)| first * SECTOR)))?;
         if let (Some((name, pieces)), Some((first, old_size))) = (tail, ending) {
@@ -558,7 +584,7 @@ pub fn write_image_with(
                 copy.write_at(VOLUME_SECTOR * SECTOR + VOLUME_SIZE, &both_ways(recorded_sectors))?;
                 // The UDF marker in the last sector says which sector it is in, with a checksum over that.
                 let last = recorded_sectors.saturating_sub(1);
-                let mut tag = read_at(&mut copy.out, u64::from(last) * SECTOR, 16).map_err(at(output))?;
+                let mut tag = read_at(&mut copy.out, u64::from(last) * SECTOR, 16).map_err(at(&partial))?;
                 if tag.len() == 16 && u16::from_le_bytes([tag[0], tag[1]]) == UDF_ANCHOR {
                     tag[12..].copy_from_slice(&last.to_le_bytes());
                     tag[4] = 0;
@@ -576,11 +602,12 @@ pub fn write_image_with(
             copy.write_at(disc.records[*name] + RECORD_SECTOR, &both_ways(*sector))?;
             copy.write_at(disc.records[*name] + RECORD_SIZE, &both_ways(data.len() as u32))?;
         }
-        Ok(())
+        copy.out.sync_all().map_err(at(&partial))
     })();
-    drop(copy); // the file is closed before it is removed
+    drop(copy); // the file is closed before it is renamed or removed
+    let written = written.and_then(|()| fs::rename(&partial, output).map_err(at(output)));
     if written.is_err() {
-        let _ = fs::remove_file(output);
+        let _ = fs::remove_file(&partial);
     }
     written
 }
@@ -814,7 +841,7 @@ pub(crate) mod tests {
         let refused = |placed: &[Placed<'_>]| fault(write_image_with(&disc, &bad, &[], placed, None));
         assert!(refused(&[place("DATA.BIN", 20, b"x")]).ends_with("SYSTEM.CNF is there"));
         assert!(refused(&[place("SUB/NOTE.TXT", 23, &[1; 3000])]).ends_with("the disc is not empty there"));
-        assert!(refused(&[place("SUB/NOTE.TXT", 17, &[1; 3000])]).ends_with("the disc is not empty there"));
+        assert!(refused(&[place("SUB/NOTE.TXT", 17, &[1; 3000])]).ends_with("the root folder is there"));
         assert!(refused(&[place("SUB/NOTE.TXT", 25, &[1; 3000])]).ends_with("after the end of the image"));
         let twice = [place("SUB/NOTE.TXT", 3, b"x"), place("DATA.BIN", 3, b"y")];
         assert!(refused(&twice).ends_with("SUB/NOTE.TXT is there"));
@@ -822,6 +849,65 @@ pub(crate) mod tests {
         let both = write_image_with(&disc, &bad, &changed, &[place("DATA.BIN", 3, b"y")], None);
         assert_eq!(fault(both), "DATA.BIN is given new contents and changed as well");
         assert!(!bad.exists());
+    }
+
+    #[test]
+    fn a_file_is_not_put_in_a_folder_nor_after_the_file_that_ends_the_image() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = image(folder.path());
+        let mut bytes = fs::read(&path).unwrap();
+        let at = |sector: usize| sector * SECTOR as usize;
+        // The folder is moved to the empty sectors at the start and given two, of which it uses one,
+        // and what follows the last file is empty.
+        bytes.copy_within(at(19)..at(20), at(3));
+        bytes[at(24)..at(25)].fill(0);
+        let sub = (at(18)..at(19)).find(|place| bytes[*place..].starts_with(b"SUB")).unwrap() - RECORD_HEAD;
+        bytes[sub + RECORD_SECTOR as usize..][..8].copy_from_slice(&both_ways(3));
+        bytes[sub + RECORD_SIZE as usize..][..8].copy_from_slice(&both_ways(2 * SECTOR as u32));
+        fs::write(&path, bytes).unwrap();
+        let disc = Disc::open(&path).unwrap();
+        assert_eq!(disc.read_from("SUB/NOTE.TXT", 0).unwrap(), NOTE);
+        let out = folder.path().join("out.iso");
+        let place = |sector| [Placed { name: "DATA.BIN", sector, data: b"new".to_vec() }];
+        let refused = |sector| fault(write_image_with(&disc, &out, &[], &place(sector), None));
+        assert_eq!(refused(4), "DATA.BIN cannot be put at sector 4: the folder SUB is there");
+        // A last file of three sectors reaches over the empty one that followed it.
+        let grown = [7; 5000];
+        let refused =
+            fault(write_image_with(&disc, &out, &[], &place(24), Some(("SUB/NOTE.TXT", &mut pieces(&[&grown])))));
+        assert_eq!(
+            refused,
+            "DATA.BIN cannot be put at sector 24: SUB/NOTE.TXT, which is given new contents, ends the image"
+        );
+        assert!(!out.exists());
+        write_image_with(&disc, &out, &[], &place(5), Some(("SUB/NOTE.TXT", &mut pieces(&[&grown])))).unwrap();
+        let built = Disc::open(&out).unwrap();
+        assert_eq!(built.read_from("DATA.BIN", 0).unwrap(), b"new");
+        assert_eq!(built.read_from("SUB/NOTE.TXT", 0).unwrap(), grown);
+    }
+
+    #[test]
+    fn a_copy_takes_its_place_only_when_it_is_whole() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = image(folder.path());
+        let before = fs::read(&path).unwrap();
+        let disc = Disc::open(&path).unwrap();
+        // Another name of the image that is read, which is the same file on the disk.
+        let link = folder.path().join("link.iso");
+        fs::hard_link(&path, &link).unwrap();
+        write_image(&disc, &link, &[("SYSTEM.CNF", 0, b"boot".to_vec())], None).unwrap();
+        assert!(fs::read(&path).unwrap() == before);
+        assert_eq!(Disc::open(&link).unwrap().read("SYSTEM.CNF", 0, 5).unwrap(), b"boot2");
+        // A copy made earlier stays when a new one cannot be finished, and nothing else is left.
+        let out = folder.path().join("out.iso");
+        fs::write(&out, b"an earlier copy").unwrap();
+        let mut failing = [Ok(b"IN A ".to_vec()), image_error("no more")].into_iter();
+        assert_eq!(fault(write_image(&disc, &out, &[], Some(("SUB/NOTE.TXT", &mut failing)))), "no more");
+        assert_eq!(fs::read(&out).unwrap(), b"an earlier copy");
+        assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 3);
+        write_image(&disc, &out, &[], None).unwrap();
+        assert!(fs::read(&out).unwrap() == before);
+        assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 3);
     }
 
     #[test]

@@ -20,6 +20,7 @@
 //! take. A file that grows out of its sectors moves to a part of the disc that nothing uses: its place
 //! is in the disc's directory and in `VMAP.DAT`.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -82,7 +83,6 @@ const ANSWERS: DialogueBox = DialogueBox { answers: true, name: "the list of ans
 /// The first word of the record that shows a line: which portrait of a scene speaks, or that it is
 /// a question with answers. With any other, the line is in the map's box or one as large.
 const SCENE_RECORDS: [u32; 2] = [0, 2];
-const ANSWERS_RECORD: u32 = 11;
 /// The lines a box shows: the speaker's name, and three more.
 pub const DIALOGUE_LINES: usize = 4;
 /// The game puts a line together, with the names it fills in, in 500 bytes.
@@ -94,7 +94,8 @@ const FILLED_IN: [(&str, usize); 5] =
 /// A caption of a place is one line: 23 of the game's own characters at most.
 const CAPTION_SIZE: Size = Size { width: 24, advance: 24 };
 pub const CAPTION_WIDTH: usize = 552;
-/// The conditions of victory and defeat, after their numbers, and of the SR point, which has none.
+/// The conditions of victory and defeat, after their numbers, and of the SR point, which has none. The
+/// game's own have up to three lines, those of the SR point too.
 const CONDITION_SIZE: Size = Size { width: 20, advance: 20 };
 pub const CONDITION_WIDTH: usize = 464;
 pub const POINT_WIDTH: usize = 494;
@@ -126,11 +127,13 @@ const HEAP_START_WORD: u32 = 0x3F_3FB4;
 /// the largest animation on the disc (1,032,192 bytes) it would be 6.0. In the scenes, on the map, in
 /// the intermission, the library and a movie it was never under 11.2. So a build that takes all it
 /// may still leaves about 5 for what was not reached, such as the end of the game with a full list of
-/// units. Every string translated, at 1.3 times the length English is expected to have, takes 204,032
+/// units. Every string translated, at 1.3 times the length English is expected to have, takes 225,536
 /// bytes.
 const MAX_HEAP_RISE: u32 = 0x10_0000;
 /// The header of the program's file that is of no use: the last, an empty part at `OVERLAYS_END`.
 const UNUSED_PART: usize = 208;
+/// The memory the game expands a stage's block in, before it copies the overlay to its place.
+const STAGE_ROOM: usize = 0x10_0000;
 /// What is left free after a grown overlay: the game clears a little after some of them.
 const AFTER_OVERLAY: usize = 0x100;
 
@@ -195,10 +198,45 @@ impl Refusals {
     }
 }
 
-/// The texts the program's new part holds, by the bytes that stand for each.
+/// A string the game makes the names of squads of, with its number among those of its kind. A saved game
+/// keeps such a name as bytes, and those of a text kept elsewhere are its number, so the number has to
+/// lead to the same text in every version of a pack: it depends on what the string is, and on nothing else.
+#[derive(Clone, Copy)]
+pub enum Saved {
+    /// One of `SQUAD_NAME_PARTS`.
+    Part(usize),
+    /// A string of `map-squads`.
+    MapSquad(usize),
+    /// The name of a unit, by the first that has it.
+    Unit(usize),
+    /// What a pilot is called in the lists, by its record.
+    Pilot(usize),
+}
+
+/// How many numbers are kept for the program's strings and the squads on the maps: more than there are.
+const SAVED_PARTS: usize = 64;
+const SAVED_MAP_SQUADS: usize = 512;
+/// How many numbers there are for the strings a saved game may hold.
+pub const SAVED_TEXTS: usize = SAVED_PARTS + SAVED_MAP_SQUADS + UNITS + (PILOTS.end - PILOTS.start) / PILOT_RECORD;
+
+impl Saved {
+    /// The number of the string among all of them.
+    pub fn place(self) -> usize {
+        match self {
+            Saved::Part(part) => part,
+            Saved::MapSquad(squad) => SAVED_PARTS + squad,
+            Saved::Unit(unit) => SAVED_PARTS + SAVED_MAP_SQUADS + unit,
+            Saved::Pilot(pilot) => SAVED_PARTS + SAVED_MAP_SQUADS + UNITS + pilot,
+        }
+    }
+}
+
+/// The texts the program's new part holds, by the bytes that stand for each. Their numbers are in this
+/// order: the short ones, those a saved game may hold, and the others.
 #[derive(Default)]
-struct Elsewhere {
+pub struct Elsewhere {
     short: Vec<Vec<u8>>,
+    saved: BTreeMap<usize, Vec<u8>>,
     long: Vec<Vec<u8>>,
     known: HashMap<Vec<u8>, usize>,
 }
@@ -206,7 +244,7 @@ struct Elsewhere {
 impl Elsewhere {
     /// The bytes to put in a field that has room for `room`: the text, or what stands for it. None
     /// when the field is too small even for that, or no more texts can be numbered.
-    fn fit(&mut self, text: Vec<u8>, room: usize) -> Option<Vec<u8>> {
+    pub fn fit(&mut self, text: Vec<u8>, room: usize) -> Option<Vec<u8>> {
         if text.len() <= room {
             return Some(text);
         }
@@ -215,6 +253,15 @@ impl Elsewhere {
             2 => self.in_two_bytes(text),
             _ => self.in_three_bytes(text),
         }
+    }
+
+    /// The same for a string a saved game may hold, in a field with room for three bytes or more. The
+    /// text is there under its number even when it fits, as a save made with an earlier version of the pack
+    /// may have the number.
+    pub fn fit_saved(&mut self, string: Saved, text: Vec<u8>, room: usize) -> Vec<u8> {
+        let place = string.place();
+        self.saved.insert(place, text.clone());
+        if text.len() <= room { text } else { letters::pointer(letters::SHORT_POINTERS + place).to_vec() }
     }
 
     fn in_two_bytes(&mut self, text: Vec<u8>) -> Option<Vec<u8>> {
@@ -254,7 +301,7 @@ impl Elsewhere {
             self.long.push(text.clone());
             self.long.len() - 1
         });
-        let number = letters::SHORT_POINTERS + index;
+        let number = letters::SHORT_POINTERS + SAVED_TEXTS + index;
         (number < letters::LONG_POINTERS).then(|| letters::pointer(number).to_vec())
     }
 
@@ -287,12 +334,16 @@ impl Elsewhere {
         Some(out)
     }
 
-    fn texts(self) -> Vec<Vec<u8>> {
+    pub fn texts(self) -> Vec<Vec<u8>> {
         let mut texts = self.short;
-        if !self.long.is_empty() {
-            texts.resize(letters::SHORT_POINTERS, Vec::new());
-            texts.extend(self.long);
+        if self.saved.is_empty() && self.long.is_empty() {
+            return texts;
         }
+        texts.resize(letters::SHORT_POINTERS + SAVED_TEXTS, Vec::new());
+        for (place, text) in self.saved {
+            texts[letters::SHORT_POINTERS + place] = text;
+        }
+        texts.extend(self.long);
         texts
     }
 }
@@ -318,7 +369,40 @@ fn in_font(char: char, looked_up: &HashMap<u16, usize>) -> bool {
     CODES.get(&char).is_some_and(|code| glyph_of(*code, looked_up).is_some())
 }
 
+/// The pen as the drawing loop moves it along a text: a tag may set the size of the characters after it,
+/// up to the end of the text or the next such tag.
+struct Pen<'a> {
+    letters: &'a Letters,
+    size: Cell<Size>,
+}
+
+impl Pen<'_> {
+    /// How far a character moves it, drawn as a narrow letter or as one of the game's own.
+    fn character(&self, char: char, narrow: bool) -> usize {
+        let size = self.size.get();
+        if narrow { self.letters.advance(char, size.width) } else { size.advance }
+    }
+
+    /// How far a tag moves it: the names filled in are taken to be of the game's own characters.
+    fn tag(&self, name: &str, value: Option<&str>) -> usize {
+        let mut size = self.size.get();
+        if let Some(number) = value.and_then(|value| usize::from_str_radix(value.trim(), 16).ok()) {
+            match name {
+                "WIDTH" | "32" => size.width = number,
+                "ADVANCE" | "34" => size.advance = number,
+                _ => {}
+            }
+        }
+        self.size.set(size);
+        tag_characters(name) * size.advance
+    }
+}
+
 impl Encoder<'_> {
+    fn pen(&self, size: Size) -> Pen<'_> {
+        Pen { letters: &self.letters, size: Cell::new(size) }
+    }
+
     fn decoded(&self, data: &[u8]) -> String {
         decode(data, Breaks::Byte, self.looked_up)
     }
@@ -338,18 +422,20 @@ impl Encoder<'_> {
     /// `text` with its lines broken at spaces to fit `limit` pixels.
     fn wrapped(&self, text: &str, size: Size, limit: usize) -> Result<String> {
         let narrow = letters::narrow_in(text, &|char| in_font(char, self.looked_up));
-        let advance = |char: char| Ok(if narrow(char) { self.letters.advance(char, size.width) } else { size.advance });
-        wrap_lines_within(text, &advance, limit, &|tag, _| tag_characters(tag) * size.advance, &[])
+        // Each character and tag is measured once, in the order of the text.
+        let pen = self.pen(size);
+        let advance = |char: char| Ok(pen.character(char, narrow(char)));
+        wrap_lines_within(text, &advance, limit, &|tag, value| pen.tag(tag, value), &[])
     }
 
     /// How wide the widest line of `text` is.
     fn width(&self, text: &str, size: Size) -> usize {
         let narrow = letters::narrow_in(text, &|char| in_font(char, self.looked_up));
+        let pen = self.pen(size);
         let of_line = |line: &str| {
             let step = |token: &Token| match token {
-                Token::Char(char) if narrow(*char) => self.letters.advance(*char, size.width),
-                Token::Char(_) => size.advance,
-                Token::Tag { name, .. } => tag_characters(name) * size.advance,
+                Token::Char(char) => pen.character(*char, narrow(*char)),
+                Token::Tag { name, value, .. } => pen.tag(name, *value),
             };
             tokens(line).iter().map(step).sum::<usize>()
         };
@@ -631,13 +717,15 @@ pub fn build(disc: &Disc, texts: &Script, output: &Path, options: &BuildOptions)
         let (form, own) = strings.sections.get(section)?;
         Some(own.iter().map(|(number, data)| (*number, decode_as(data, *form, &looked_up))).collect())
     };
+    let mut refusals = Refusals::default();
+    let texts = without_withdrawn(texts, &program_file(disc)?, &looked_up, &mut refusals);
     let mut changes: BTreeMap<String, Changes> = BTreeMap::new();
     let mut count = 0;
-    for (section, number, text) in changes_by_place(texts, own_text)? {
+    for (section, number, text) in changes_by_place(&texts, own_text)? {
         changes.entry(section).or_default().insert(number, text);
         count += 1;
     }
-    if changes.is_empty() {
+    if changes.is_empty() && refusals.0.is_empty() {
         ps2::write_image(disc, output, &[], None)?;
         return Ok(Built { summary: vec!["no string is changed: the image is the game's own".into()] });
     }
@@ -674,7 +762,7 @@ pub fn build(disc: &Disc, texts: &Script, output: &Path, options: &BuildOptions)
         encoder: &encoder,
         strings: &strings,
         wrap: options.wrap,
-        refusals: Refusals::default(),
+        refusals,
         elsewhere: Elsewhere::default(),
         files: Files::default(),
         program: Program { data: program_file(disc)?.to_vec() },
@@ -726,6 +814,43 @@ pub fn build(disc: &Disc, texts: &Script, output: &Path, options: &BuildOptions)
         summary.push(format!("moved to an empty part of the disc: {}", moved_files.join(", ")));
     }
     Ok(Built { summary })
+}
+
+/// The pack's strings without those that versions of ventris that could only extract this game had in its
+/// script, and that are not for a translation: they may be there as the game has them, and a copy of a name
+/// as the pack translates that name. Any other change of them is refused.
+fn without_withdrawn(
+    texts: &Script,
+    program: &[u8],
+    looked_up: &HashMap<u16, usize>,
+    refusals: &mut Refusals,
+) -> Script {
+    let mut texts = texts.clone();
+    let Some(strings) = texts.get_mut(PROGRAM_SECTION) else { return texts };
+    let withdrawn: Vec<u32> = strings.keys().copied().filter(|number| is_working(*number)).collect();
+    for number in withdrawn {
+        let text = strings.remove(&number).unwrap_or_default();
+        let own = zero_ended(program, number as usize).map(|own| decode(own, Breaks::Byte, looked_up));
+        if own.is_some_and(|own| own == text) {
+            continue;
+        }
+        let name = string_name(PROGRAM_SECTION, number);
+        match SAME_STRINGS.iter().find(|(_, copies)| copies.contains(&number)) {
+            Some((first, _)) if strings.get(first) == Some(&text) => {}
+            Some((first, _)) => refusals.add(
+                &name,
+                format!(
+                    "is a copy of {}, whose text a build gives to all of them: take it out of the pack",
+                    string_name(PROGRAM_SECTION, *first)
+                ),
+            ),
+            None => refusals.add(&name, "is not for a translation, as the game works with it: take it out of the pack"),
+        }
+    }
+    if strings.is_empty() {
+        texts.remove(PROGRAM_SECTION);
+    }
+    texts
 }
 
 /// How many bytes a build takes from the memory the game hands out when it has it start at `start`,
@@ -823,6 +948,9 @@ impl Work<'_> {
                             format!("takes {taken} bytes, and the game has room for {DIALOGUE_BYTES}: shorten it"),
                         );
                     }
+                    if !lines && kinds.get(number) == Some(&Info::Squad) && data.len() > SQUAD_BYTES {
+                        self.refusals.add(&name, too_long(data.len(), SQUAD_BYTES));
+                    }
                     found.insert(*number, data);
                 }
             }
@@ -850,7 +978,7 @@ impl Work<'_> {
                 if text.len() >= ADVERT_BYTES {
                     let name = string_name(&info, at as u32);
                     let (taken, room) = (text.len(), ADVERT_BYTES - 1);
-                    self.refusals.add(&name, format!("takes {taken} bytes, and there is room for {room}: shorten it"));
+                    self.refusals.add(&name, too_long(taken, room));
                     continue;
                 }
                 fields.push((at, size, text));
@@ -883,7 +1011,15 @@ impl Work<'_> {
             }
             self.overlays_end = self.overlays_end.max(STAGE_BASE + (image.len() + AFTER_OVERLAY) as u32);
             let block = lz_varint::decompress(&data[offsets[*index] as usize..], 0)?.0;
-            blocks.insert(*index, repacked(&block, &BTreeMap::from([(0, image)]))?);
+            let block = repacked(&block, &BTreeMap::from([(0, image)]))?;
+            if block.len() > STAGE_ROOM {
+                return text_error(format!(
+                    "{} takes {} bytes with its text, and the game has room for {STAGE_ROOM}: shorten its strings",
+                    overlay.name,
+                    block.len()
+                ));
+            }
+            blocks.insert(*index, block);
         }
         let rebuilt = rebuilt_blocks(&data, &offsets, &blocks)?;
         let bounds = self.disc.read_from(STAGE_TABLE_BOUNDS, 0)?;
@@ -904,7 +1040,7 @@ impl Work<'_> {
     ) -> std::result::Result<String, String> {
         let own = self.encoder.decoded(self.own(section, number)).split('\n').count();
         let (size, width, most, what) = match kind {
-            None => return Ok(text.to_string()),
+            None | Some(Info::Squad) => return Ok(text.to_string()),
             Some(Info::Caption) => (CAPTION_SIZE, CAPTION_WIDTH, own, "the caption"),
             Some(Info::Condition) => (CONDITION_SIZE, CONDITION_WIDTH, CONDITION_LINES, "the list of conditions"),
             Some(Info::Point) => (CONDITION_SIZE, POINT_WIDTH, CONDITION_LINES, "the condition of the SR point"),
@@ -949,7 +1085,7 @@ impl Work<'_> {
         for (number, text) in changes.get(MAP_SQUADS_SECTION).into_iter().flatten() {
             let name = string_name(MAP_SQUADS_SECTION, *number);
             let Some(data) = self.encoded(&name, text, Breaks::Byte) else { continue };
-            let Some(data) = self.fit(&name, data, MAP_SQUAD_BYTES) else { continue };
+            let data = self.elsewhere.fit_saved(Saved::MapSquad(*number as usize), data, SQUAD_BYTES);
             names.insert(self.own(MAP_SQUADS_SECTION, *number).to_vec(), data);
         }
         names
@@ -964,7 +1100,14 @@ impl Work<'_> {
         place: &DialogueBox,
     ) -> std::result::Result<String, String> {
         let own = decode(self.own(section, number), Breaks::Byte, self.encoder.looked_up);
-        let most = own.split('\n').count().max(DIALOGUE_LINES);
+        let own_lines = own.split('\n').count();
+        let lines = text.split('\n').count();
+        if place.answers && lines != own_lines {
+            return Err(format!(
+                "has {lines} lines, and must have the {own_lines} of the game's own, whose last are the answers"
+            ));
+        }
+        let most = own_lines.max(DIALOGUE_LINES);
         let fitted = |text: &str, most: usize| {
             if place.answers && self.encoder.width(text, place.size) > place.width {
                 return Err(format!("has a line wider than {}, {} pixels: shorten it", place.name, place.width));
@@ -988,42 +1131,48 @@ impl Work<'_> {
         Ok(format!("{speaker}\n{}", fitted(said, most - 1).map_err(|why| format!("{why} (after the speaker's name)"))?))
     }
 
-    /// The game finds the glossary entry a link leads to by its term, so the two must be the same.
+    /// The game finds the glossary entry a link leads to by its term, so the two must be the same: in the
+    /// lines the pack changes, and in the others that link to a term it changes.
     fn check_links(&mut self, overlay: &Overlay, lines: Option<&Changes>, info: Option<&Changes>) {
+        if lines.is_none() && info.is_none() {
+            return;
+        }
         let looked_up = self.encoder.looked_up;
-        for (number, text) in lines.into_iter().flatten() {
-            let name = string_name(&overlay.name, *number);
-            let own = decode(self.own(&overlay.name, *number), Breaks::Byte, looked_up);
-            let terms = link_terms(overlay, *number);
-            let current: Vec<(u32, String)> = terms
-                .iter()
-                .map(|offset| {
-                    let text = info.and_then(|info| info.get(offset)).cloned();
-                    let own = || zero_ended(&overlay.image, *offset as usize).unwrap_or(&[]);
-                    (*offset, text.unwrap_or_else(|| decode(own(), Breaks::Byte, looked_up)))
-                })
-                .collect();
-            let (own_links, new_links) = (links(&own), links(text));
-            if terms.is_empty() || own_links.is_empty() {
+        let info_section = format!("{}{INFO}", overlay.name);
+        let own_term =
+            |offset: u32| decode(zero_ended(&overlay.image, offset as usize).unwrap_or(&[]), Breaks::Byte, looked_up);
+        let changed_term = |offset: &u32| info.and_then(|info| info.get(offset));
+        for (number, terms) in link_terms(overlay) {
+            let changed = lines.and_then(|lines| lines.get(&number));
+            if changed.is_none() && !terms.iter().any(|term| changed_term(term).is_some()) {
                 continue;
             }
-            for link in &new_links {
-                if !current.iter().any(|(_, term)| term == link) {
-                    let terms: Vec<String> = current
-                        .iter()
-                        .map(|(offset, term)| {
-                            format!("{} ({})", quoted(term), string_name(&format!("{}{INFO}", overlay.name), *offset))
-                        })
-                        .collect();
-                    self.refusals.add(
-                        &name,
-                        format!(
-                            "links to {}, which must be written as the glossary entry's term is: {}",
-                            quoted(link),
-                            terms.join(", ")
-                        ),
-                    );
-                }
+            let own = decode(self.own(&overlay.name, number), Breaks::Byte, looked_up);
+            let own_links = links(&own);
+            let own_terms: Vec<String> = terms.iter().map(|term| own_term(*term)).collect();
+            let current: Vec<String> =
+                terms.iter().zip(&own_terms).map(|(term, own)| changed_term(term).unwrap_or(own).clone()).collect();
+            // In a line the pack leaves as it is, the links that find their term in the game itself.
+            let wanted: Vec<&str> = match changed {
+                Some(_) if own_links.is_empty() => continue,
+                Some(text) => links(text),
+                None => own_links.into_iter().filter(|link| own_terms.iter().any(|term| term == link)).collect(),
+            };
+            for link in wanted.iter().filter(|link| !current.iter().any(|term| term == *link)) {
+                let terms: Vec<String> = current
+                    .iter()
+                    .zip(&terms)
+                    .map(|(text, offset)| format!("{} ({})", quoted(text), string_name(&info_section, *offset)))
+                    .collect();
+                let still = if changed.is_none() { "is not in the pack and still " } else { "" };
+                self.refusals.add(
+                    &string_name(&overlay.name, number),
+                    format!(
+                        "{still}links to {}, which must be written as the glossary entry's term is: {}",
+                        quoted(link),
+                        terms.join(", ")
+                    ),
+                );
             }
         }
     }
@@ -1089,15 +1238,25 @@ impl Work<'_> {
             let name = string_name(PILOTS_SECTION, *number);
             let field = PILOT_NAMES[(number % PILOT_STRIDE) as usize].clone();
             let Some(data) = self.encoded(&name, text, Breaks::Byte) else { continue };
-            let Some(data) = self.fit(&name, data, field.len() - 1) else { continue };
-            let record = PILOTS.start + (number / PILOT_STRIDE) as usize * PILOT_RECORD;
+            let pilot = (number / PILOT_STRIDE) as usize;
+            let data = match number % PILOT_STRIDE {
+                0 => Some(self.elsewhere.fit_saved(Saved::Pilot(pilot), data, PILOT_IN_SQUAD)),
+                _ => self.fit(&name, data, field.len() - 1),
+            };
+            let Some(data) = data else { continue };
+            let record = PILOTS.start + pilot * PILOT_RECORD;
             put_field(&mut lists[record + field.start..record + field.end], &data);
         }
+        let units = unit_names(&lists);
         for (number, text) in changes.get(DATA_LISTS_SECTION).into_iter().flatten() {
             let name = string_name(DATA_LISTS_SECTION, *number);
             let Some(data) = self.encoded(&name, text, Breaks::Byte) else { continue };
             let own = self.own(DATA_LISTS_SECTION, *number).len();
-            let Some(data) = self.fit(&name, data, own) else { continue };
+            let data = match units.get(number) {
+                Some(unit) => Some(self.elsewhere.fit_saved(Saved::Unit(*unit), data, own.min(UNIT_IN_SQUAD))),
+                None => self.fit(&name, data, own),
+            };
+            let Some(data) = data else { continue };
             put_field(&mut lists[*number as usize..][..own], &data);
         }
         self.files.whole.insert(DATA_LISTS, lz_varint::compress(&lists, lz_varint::header(&packed, 0)?.flags));
@@ -1109,7 +1268,7 @@ impl Work<'_> {
         let taken = data.len();
         let fitted = self.elsewhere.fit(data, room);
         if fitted.is_none() {
-            self.refusals.add(name, format!("takes {taken} bytes, and there is room for {room}: shorten it"));
+            self.refusals.add(name, too_long(taken, room));
         }
         fitted
     }
@@ -1130,6 +1289,25 @@ impl Work<'_> {
         }
         for (number, text) in &texts {
             let name = string_name(PROGRAM_SECTION, *number);
+            if CARD_TITLES.contains(number) {
+                match card_title(text) {
+                    Ok(data) => self.put_string(*number, &data, CARD_TITLE_BYTES),
+                    Err(why) => self.refusals.add(&name, why),
+                }
+                continue;
+            }
+            // The brackets may be narrow ones: the game's own are put there.
+            let blanks_kept = [BLANKS_END, "(　　　)"].iter().find_map(|end| text.strip_suffix(end));
+            let text = &match blanks_kept.filter(|_| OVER_BLANKS.contains(number)) {
+                Some(before) => format!("{before}{BLANKS_END}"),
+                None if OVER_BLANKS.contains(number) => {
+                    let why =
+                        format!("must end with three wide blanks in brackets, {BLANKS_END}: the game draws there");
+                    self.refusals.add(&name, why);
+                    continue;
+                }
+                None => text.clone(),
+            };
             let Some(data) = self.encoded(&name, text, Breaks::Byte) else { continue };
             let own = self.own(PROGRAM_SECTION, *number).len();
             // The heroes' names, which the game compares with others that are the same. A saved game
@@ -1138,10 +1316,17 @@ impl Work<'_> {
                 let room = (own + 1).next_multiple_of(PROGRAM_ALIGNMENT as usize).min(HERO_NAME + 1) - 1;
                 let taken = data.len();
                 if taken > room {
-                    self.refusals.add(&name, format!("takes {taken} bytes, and there is room for {room}: shorten it"));
+                    self.refusals.add(&name, too_long(taken, room));
                     continue;
                 }
                 copies.iter().chain([number]).for_each(|copy| self.put_string(*copy, &data, room));
+                continue;
+            }
+            if let Some(part) = SQUAD_NAME_PARTS.iter().position(|part| part == number) {
+                // One of a single character has zeros after it, up to the next multiple of 8.
+                let room = own.max(3);
+                let data = self.elsewhere.fit_saved(Saved::Part(part), data, room);
+                self.put_string(*number, &data, room);
                 continue;
             }
             if TWO_BYTE_STRINGS.contains(number) {
@@ -1344,7 +1529,11 @@ impl Work<'_> {
         let mut out = Vec::new();
         for part in [before, &blanks, &after.to_string()] {
             let bytes = self.encoded(name, part, Breaks::Byte)?;
-            out.extend(if part == blanks { bytes } else { self.elsewhere.exactly_two(bytes)? });
+            let fitted = if part == blanks { Some(bytes) } else { self.elsewhere.exactly_two(bytes) };
+            if fitted.is_none() {
+                self.refusals.add(name, "cannot be kept elsewhere: too many short texts are already");
+            }
+            out.extend(fitted?);
         }
         out.extend_from_slice(self.own(PROGRAM_SECTION, number).get(out.len()..)?);
         Some(out)
@@ -1447,9 +1636,8 @@ impl Work<'_> {
                 let name = string_name(SQUADS_SECTION, *number);
                 let Some(data) = self.encoded(&name, text, Breaks::Byte) else { continue };
                 // The player may change it, and a saved game keeps it, so it is never kept elsewhere.
-                if data.len() >= SQUAD_NAME.len() {
-                    let (taken, room) = (data.len(), SQUAD_NAME.len() - 1);
-                    self.refusals.add(&name, format!("takes {taken} bytes, and there is room for {room}: shorten it"));
+                if data.len() > SQUAD_BYTES {
+                    self.refusals.add(&name, too_long(data.len(), SQUAD_BYTES));
                     continue;
                 }
                 let start = entry.start + *number as usize * SQUAD_RECORD + SQUAD_NAME.start;
@@ -1604,8 +1792,10 @@ impl Work<'_> {
     }
 }
 
-/// The most bytes of a squad's name on a stage's map: the game's own longest.
-pub const MAP_SQUAD_BYTES: usize = 22;
+/// The most bytes of a pilot's name in a squad's, which the game cuts there, and of a unit's, which with
+/// what follows it is cut to 21: a text kept elsewhere is three bytes that must not be cut.
+const PILOT_IN_SQUAD: usize = 16;
+const UNIT_IN_SQUAD: usize = 18;
 /// The room for a market's advertisement, with the zero byte that ends it.
 const ADVERT_BYTES: usize = 128;
 /// The most bytes of a name of terrain.
@@ -1630,6 +1820,34 @@ const LIBRARY_DESCRIPTIONS: std::ops::RangeInclusive<u32> = 5..=6;
 const SUMMARY_SIZE: Size = Size { width: 16, advance: 16 };
 pub const SUMMARY_WIDTH: usize = 384;
 
+fn too_long(taken: usize, room: usize) -> String {
+    format!("takes {taken} bytes, and there is room for {room}: shorten it")
+}
+
+/// A title of the game's saves for the console's own browser: two bytes a character, with ASCII made wide.
+fn card_title(text: &str) -> std::result::Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    for char in text.chars() {
+        let wide = match char {
+            ' ' => BLANK,
+            '!'..='~' => char::from_u32(char as u32 + WIDE_DIGITS).unwrap_or(char),
+            _ => char,
+        };
+        let Some(code) = CODES.get(&wide) else {
+            return Err(format!(
+                "has {}, which the console's own browser, where this title is shown, does not draw",
+                quoted(&char.to_string())
+            ));
+        };
+        out.extend(code.to_be_bytes());
+    }
+    if out.len() > CARD_TITLE_BYTES {
+        let (characters, room) = (out.len() / 2, CARD_TITLE_BYTES / 2);
+        return Err(format!("is {characters} characters, and there is room for {room}: shorten it"));
+    }
+    Ok(out)
+}
+
 /// Fill a field with a text and zero bytes.
 fn put_field(field: &mut [u8], data: &[u8]) {
     field.fill(0);
@@ -1645,7 +1863,7 @@ fn dialogue_boxes(overlay: &Overlay) -> HashMap<u32, &'static DialogueBox> {
         let Some(line) = record[RECORD_TEXT / 4].checked_sub(STAGE_BASE) else { continue };
         let place = match record[0] {
             kind if SCENE_RECORDS.contains(&kind) => &SCENE,
-            ANSWERS_RECORD => &ANSWERS,
+            kind if CHOICE_KINDS.contains(&kind) => &ANSWERS,
             _ => &MAP,
         };
         let known = found.entry(line).or_insert(place);
@@ -1656,21 +1874,19 @@ fn dialogue_boxes(overlay: &Overlay) -> HashMap<u32, &'static DialogueBox> {
     found
 }
 
-/// Where the terms are of the glossary entries that the records of a stage's line link to.
-fn link_terms(overlay: &Overlay, line: u32) -> Vec<u32> {
+/// Where the terms are of the glossary entries that a stage's lines link to, by line.
+fn link_terms(overlay: &Overlay) -> BTreeMap<u32, Vec<u32>> {
     let image = &overlay.image;
     let inside = |address: u32| address.checked_sub(STAGE_BASE).filter(|offset| (*offset as usize) < image.len());
     let at = |offset: usize| word(image, offset).unwrap_or(0);
-    let mut found = Vec::new();
+    let mut found: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
     for place in (0..image.len().saturating_sub(RECORD_SIZE - RECORD_TEXT)).step_by(4) {
-        if at(place) != STAGE_BASE + line {
-            continue;
-        }
-        let Some(link) = inside(at(place + 8)).map(|link| link as usize) else { continue };
-        let (Some(list), count) = (inside(at(link)), at(link + 4)) else { continue };
+        let (Some(line), Some(link)) = (inside(at(place)), inside(at(place + 8))) else { continue };
+        let (Some(list), count) = (inside(at(link as usize)), at(link as usize + 4)) else { continue };
         for index in 0..count.min(MOST_LINKS) as usize {
             let term = inside(at(list as usize + 4 * index)).and_then(|entry| inside(at(entry as usize)));
-            found.extend(term.filter(|term| !found.contains(term)));
+            let terms = found.entry(line).or_default();
+            terms.extend(term.filter(|term| !terms.contains(term)));
         }
     }
     found
